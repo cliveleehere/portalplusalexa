@@ -1,0 +1,14 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="local.portal.dockhey" android:versionCode="1" android:versionName="1.0">
+    <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="28"/>
+    <application android:label="Dock Hey" android:allowBackup="false">
+        <activity android:name="local.portal.alexawake.Wake$Dock" android:label="Dock Hey"
+            android:icon="@android:drawable/ic_btn_speak_now"
+            android:theme="@android:style/Theme.NoDisplay"
+            android:excludeFromRecents="true" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

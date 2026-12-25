@@ -1,0 +1,23 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="local.portal.listener" android:versionCode="1" android:versionName="1.0">
+    <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="28"/>
+    <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+    <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS"/>
+    <application android:label="Portal Listener" android:allowBackup="false" android:icon="@android:drawable/ic_btn_speak_now" android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen">
+        <activity android:name=".Listener$Controls" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity>
+        <activity android:name=".Listener$Indicator" android:taskAffinity="local.portal.listener.indicator" android:launchMode="singleTask" android:resizeableActivity="true" android:excludeFromRecents="true" android:exported="false"/>
+        <service android:name=".Listener" android:exported="false"/>
+        <receiver android:name=".Listener$Boot" android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED"/>
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED"/>
+            </intent-filter>
+        </receiver>
+    </application>
+</manifest>
