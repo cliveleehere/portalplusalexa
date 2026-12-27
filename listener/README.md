@@ -4,7 +4,7 @@ Independent local wake detection for this first-generation Portal+ (Android 9, a
 
 The listener has microphone, foreground service and boot permissions, not internet access. It processes 16 kHz mono samples in memory, does not save recordings or transcripts, and releases the microphone before invoking the installed Amazon Falcon client. Amazon handles the request under your Alexa account settings. False activations are possible. Use the device privacy switch to mute.
 
-The small visible indicator on Android's simulated display is required by this firmware. Its configuration is 160x120/120. While the microphone is muted, another recording is visible before capture, or Android reports a call, the listener waits. It retries failed or silent inputs and resets the recognizer between sessions. It does not reboot the device, override mute, or force-stop other apps.
+The small visible indicator on Android's simulated display is required by this firmware. Its configuration is 160x120/120. To reduce image retention, the status text and teal mic icon move together once a minute while the simulated display is visible, choosing a new cell from a 10×10 grid and a random offset within that cell. The icon lights up when Portal Listener detects sound during capture; it no longer appears on the main screen. While the microphone is muted, another recording is visible before capture, or Android reports a call, the listener waits. It retries failed or silent inputs and resets the recognizer between sessions. It does not reboot the device, override mute, or force-stop other apps.
 
 ## Build and install
 

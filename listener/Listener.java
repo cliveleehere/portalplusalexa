@@ -261,83 +261,109 @@ public final class Listener extends Service {
         }
     }
     public static class Indicator extends Activity {
+        private static final long SHIFT_INTERVAL_MS = 60_000;
+        private static final int GRID_SIZE = 10;
+        private static final int POSITION_COUNT = GRID_SIZE * GRID_SIZE;
         TextView text;
-        public void onCreate(Bundle state) {
+        ImageView badge;
+        LinearLayout contents;
+        FrameLayout frame;
+        private final Random random = new Random();
+        private int position = random.nextInt(POSITION_COUNT);
+        private float jitterX = random.nextFloat(), jitterY = random.nextFloat();
+        boolean badgeVisible;
+
+        private final Runnable shiftIndicator = new Runnable() {
+            @Override public void run() {
+                position = (position + 1 + random.nextInt(POSITION_COUNT - 1)) % POSITION_COUNT;
+                jitterX = random.nextFloat();
+                jitterY = random.nextFloat();
+                positionContents();
+                contents.postDelayed(this, SHIFT_INTERVAL_MS);
+            }
+        };
+
+        @Override public void onCreate(Bundle state) {
             super.onCreate(state);
-            indicator = this;
-            text = label(this, status, 20);
+            frame = new FrameLayout(this) {
+                @Override protected void onLayout(boolean changed, int left, int top, int right, int bottom) {
+                    super.onLayout(changed, left, top, right, bottom);
+                    positionContents();
+                }
+            };
+            frame.setBackgroundColor(0xff000000);
+            frame.setPadding(dp(4), dp(4), dp(4), dp(4));
+            contents = new LinearLayout(this);
+            contents.setOrientation(LinearLayout.VERTICAL);
+            contents.setGravity(Gravity.CENTER_HORIZONTAL);
+            text = label(this, status, 14);
             text.setTextColor(0xff49796e);
-            text.setBackgroundColor(0xff000000);
-            setContentView(text);
-        }
-        public void onDestroy() {
-            if (indicator == this) indicator = null;
-            super.onDestroy();
-        }
-    }
+            contents.addView(text);
 
-    public static class AlexaTextInput extends AccessibilityService {
-        ImageView listeningBadge;
-
-        @Override protected void onServiceConnected() {
-            textInput = this;
-            refreshListeningBadge();
-        }
-        @Override public void onAccessibilityEvent(AccessibilityEvent event) {}
-        @Override public void onInterrupt() {}
-        @Override public void onDestroy() {
-            if (textInput == this) textInput = null;
-            setListeningBadge(false, false);
-            super.onDestroy();
-        }
-
-        private void setListeningBadge(boolean capturing, boolean audible) {
-            if (listeningBadge != null && capturing) {
-                animateListeningBadge(audible);
-                return;
-            }
-            if (!capturing && listeningBadge == null) return;
-            WindowManager windows = getSystemService(WindowManager.class);
-            if (!capturing) {
-                listeningBadge.animate().cancel();
-                windows.removeViewImmediate(listeningBadge);
-                listeningBadge = null;
-                return;
-            }
-            ImageView badge = new ImageView(this);
+            badge = new ImageView(this);
             badge.setImageResource(android.R.drawable.ic_btn_speak_now);
             badge.setAlpha(0f);
-            badge.setColorFilter(0xff80d4c5);
-            badge.setPadding(dp(6), dp(6), dp(6), dp(6));
+            badge.setColorFilter(0xff91ddcf);
+            badge.setPadding(dp(5), dp(5), dp(5), dp(5));
             badge.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
             GradientDrawable background = new GradientDrawable();
             background.setShape(GradientDrawable.OVAL);
             background.setColor(0xd9222c2b);
             background.setStroke(dp(1), 0xff487970);
             badge.setBackground(background);
-            WindowManager.LayoutParams layout = new WindowManager.LayoutParams(dp(28), dp(28),
-                    WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
-                    android.graphics.PixelFormat.TRANSLUCENT);
-            layout.gravity = Gravity.TOP | Gravity.RIGHT;
-            layout.x = layout.y = dp(16);
-            layout.setTitle("Portal Listener microphone badge");
-            try {
-                windows.addView(badge, layout);
-                listeningBadge = badge;
-                animateListeningBadge(audible);
-            } catch (WindowManager.BadTokenException e) {
-                Log.w(TAG, "Could not attach microphone badge", e);
-            }
+            contents.addView(badge, new LinearLayout.LayoutParams(dp(42), dp(42)));
+
+            frame.addView(contents, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.LEFT));
+            setContentView(frame);
+            indicator = this;
+            refreshListeningBadge();
         }
 
-        private void animateListeningBadge(boolean audible) {
-            listeningBadge.animate().alpha(audible ? 0.72f : 0f)
-                    .setDuration(audible ? 160 : 280).start();
+        @Override protected void onStart() {
+            super.onStart();
+            contents.postDelayed(shiftIndicator, SHIFT_INTERVAL_MS);
+        }
+
+        @Override protected void onStop() {
+            contents.removeCallbacks(shiftIndicator);
+            super.onStop();
+        }
+
+        @Override public void onDestroy() {
+            badge.animate().cancel();
+            if (indicator == this) indicator = null;
+            super.onDestroy();
+        }
+
+        private void setListeningBadge(boolean visible) {
+            if (badgeVisible == visible) return;
+            badgeVisible = visible;
+            badge.animate().alpha(visible ? 0.78f : 0f)
+                    .setDuration(visible ? 160 : 280).start();
         }
 
         private int dp(int size) {
             return Math.round(size * getResources().getDisplayMetrics().density);
+        }
+
+        private void positionContents() {
+            int travelX = Math.max(0, frame.getWidth() - frame.getPaddingRight() - contents.getRight());
+            int travelY = Math.max(0, frame.getHeight() - frame.getPaddingBottom() - contents.getBottom());
+            contents.setTranslationX(travelX * (position % GRID_SIZE + jitterX) / GRID_SIZE);
+            contents.setTranslationY(travelY * (position / GRID_SIZE + jitterY) / GRID_SIZE);
+        }
+    }
+
+    public static class AlexaTextInput extends AccessibilityService {
+        @Override protected void onServiceConnected() {
+            textInput = this;
+        }
+        @Override public void onAccessibilityEvent(AccessibilityEvent event) {}
+        @Override public void onInterrupt() {}
+        @Override public void onDestroy() {
+            if (textInput == this) textInput = null;
+            super.onDestroy();
         }
 
         boolean send(String request) {
@@ -377,11 +403,9 @@ public final class Listener extends Service {
     }
 
     static void refreshListeningBadge() {
-        AlexaTextInput input = textInput;
-        if (input == null) return;
+        if (indicator == null) return;
         Listener listener = activeListener;
-        input.setListeningBadge(listener != null && listener.capturing,
-                listener != null && listener.hearingSound);
+        indicator.setListeningBadge(listener != null && listener.capturing && listener.hearingSound);
     }
 
     // Meter the same PCM frames we already read; this doesn't affect recognition.
