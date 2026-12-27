@@ -10,6 +10,10 @@ The small visible indicator on Android's simulated display is required by this f
 
 In Portal Listener, turn off **Also wake on "Alexa" alone** to accept only **Hey Alexa**. Both phrases are enabled by default. The switch takes effect without restarting and the setting survives reboot.
 
+In **Portal Listener**, use **Transcribe full command** to choose how requests are handed off. On (the default), say the wake phrase and request together. With **Portal Listener typed requests** accessibility enabled, the listener transcribes locally and sends the text using Falcon's **Send a message to Alexa** field. Falcon and Amazon then handle the submitted text. Off, the wake phrase opens Falcon's microphone without transcribing the command; wait for Alexa's cue before speaking. If transcription or the field is unavailable, the listener also falls back to Alexa's microphone. The switch takes effect on the next wake and survives reboot.
+
+If Android's Accessibility settings don't list the service, use ADB to append `local.portal.listener/local.portal.listener.Listener$AlexaTextInput` to the colon-separated `enabled_accessibility_services` secure setting, preserving existing entries. Accessibility must also be enabled (`accessibility_enabled` set to `1`). To turn off only typed requests, remove that one entry.
+
 Use Windows PowerShell with Android Studio JBR, SDK platform 37, Build Tools 36.0.0 and NDK 30.0.16248370. Check the paths in [build.ps1](build.ps1). The device needs Immortal and Amazon Falcon. Falcon's signing certificate is pinned in [Listener.java](Listener.java).
 
 From this directory, download the dependencies below into a new `vendor` directory. Save the Android AAR as **vosk.aar** and the zipped model as **model.zip** without extracting it. The build checks both SHA-256 hashes.

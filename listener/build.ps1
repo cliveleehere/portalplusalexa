@@ -24,7 +24,9 @@ if ($LASTEXITCODE) {throw 'JNI build failed'}
 if ($LASTEXITCODE) {throw 'Java build failed'}
 & "$bt/d8.bat" --lib $jar --min-api 28 @(Get-ChildItem local/portal/listener/*.class -Name | ForEach-Object {"local/portal/listener/$_"})
 if ($LASTEXITCODE) {throw 'D8 failed'}
-& "$bt/aapt2.exe" link -I $jar --manifest "$src/AndroidManifest.xml" -o unsigned.apk
+& "$bt/aapt2.exe" compile --dir "$src/res" -o compiled-res.zip
+if ($LASTEXITCODE) {throw 'Resource compilation failed'}
+& "$bt/aapt2.exe" link -I $jar --manifest "$src/AndroidManifest.xml" -o unsigned.apk compiled-res.zip
 if ($LASTEXITCODE) {throw 'Manifest failed'}
 & "$bt/aapt.exe" add unsigned.apk classes.dex lib/arm64-v8a/libvosk.so lib/arm64-v8a/liblistener.so assets/model.zip
 if ($LASTEXITCODE) {throw 'Packaging failed'}
