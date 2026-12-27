@@ -11,3 +11,6 @@ Wake detection runs without a USB connection. Amazon handles requests after acti
 ## Legacy: Alexa Wake
 
 [Alexa Wake](alexa-wake/README.md) is retained for reference and rollback only. Do not install it alongside an active Portal Listener or run the old USB watchers during normal use.
+
+## DISCLAIMER NOTICE
+** THIS WAS 100% VIBECODED!! Use at your own risk. I assume no responsibility for any damage this may cause, either directly or indirectly. ** 
