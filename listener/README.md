@@ -48,7 +48,7 @@ If the display setting is missing (`null`), restore it with `adb shell settings 
     adb shell pm disable-user --user 0 com.millennium
     adb shell pm enable local.portal.listener
 
-Open Portal Listener in Immortal. If the button says **Pause listening**, it is already enabled. Otherwise select **Start listening** and allow microphone access. The small indicator should read **Listening**. Unplug USB once setup is complete.
+Open Portal Listener in Immortal. If the button says **Pause listening**, it is already enabled. Otherwise select **Start listening** and allow microphone access. The small display stays black while listening. Say “Hey Alexa” and look for the mint microphone badge to confirm wake detection. Unplug USB once setup is complete.
 
 ## Restore the prior setup
 
