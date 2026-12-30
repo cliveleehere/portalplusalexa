@@ -4,15 +4,26 @@ Independent local wake detection for this first-generation Portal+ (Android 9, a
 
 The listener has microphone, foreground service and boot permissions, not internet access. It processes 16 kHz mono samples in memory, does not save recordings or transcripts, and releases the microphone before invoking the installed Amazon Falcon client. Amazon handles the request under your Alexa account settings. False activations are possible. Use the device privacy switch to mute.
 
-The small visible indicator on Android's simulated display is required by this firmware. Its configuration is 160x120/120. When listening is paused, the display shows only **Paused**. While listening, it stays black until a wake phrase matches. Listener then shows a round mint microphone badge for 1.5 seconds and plays a quiet Android confirmation click. The badge position shifts once a minute to reduce image retention. While the microphone is muted, another recording is visible before capture, or Android reports a call, the listener waits. It retries failed or silent inputs and resets the recognizer between sessions. It does not reboot the device, override mute, or force-stop other apps.
+## Wake words and commands
+
+Turn off **Also wake on "Alexa" alone** to require **Hey Alexa**. Both wake phrases are enabled by default. Changes take effect on the next wake and survive reboot.
+
+- **Transcribe full command on (default):** Say the command with the wake phrase or pause briefly. If Listener recognizes only the wake phrase, it waits for a command, then resumes listening without opening Falcon. With **Portal Listener typed requests** enabled in Android Accessibility, recognized commands go to Falcon’s **Send a message to Alexa** field. If text entry is unavailable after a command is recognized, Falcon can open its microphone instead.
+- **Transcribe full command off:** The wake phrase opens Falcon immediately. Wait for Alexa’s cue before speaking.
+- **Wait after wake word** controls how long Listener waits for the first recognized words after Vosk finalizes a wake phrase alone. Choose 1.0–8.0 seconds in 0.1-second steps (default 3.0). Capture is limited to 10 seconds from wake detection.
+- **Wake sound volume** controls the Soft Spring cue (default 75%). Release the slider to preview it. Set it to 0% to mute the cue without changing system volume. Both the slider and the wait setting are disabled when transcription is off.
+
+## Microphone and display
+
+The firmware requires a visible activity for microphone access. Listener uses a small simulated display (`160x120/120`) that stays black while listening and shows **Paused** when paused.
+
+On wake, a solid mint microphone badge appears for 1.5 seconds. With the accessibility service connected, it chooses one of six positions at the upper right of the main screen without repeating the last position or intercepting taps. Otherwise it appears on the translucent simulated display, where its position shifts once a minute.
+
+Listener waits when the microphone is muted, another recorder is active before capture, or Android reports a call. It retries failed or silent inputs and resets the recognizer between sessions. It does not reboot the device, override mute, or force-stop other apps.
 
 ## Build and install
 
-In Portal Listener, turn off **Also wake on "Alexa" alone** to accept only **Hey Alexa**. Both phrases are enabled by default. The switch takes effect without restarting and the setting survives reboot.
-
-In **Portal Listener**, use **Transcribe full command** to choose how requests are handed off. On (the default), say the wake phrase and request together or pause briefly. **Wait after wake word** sets how long Listener waits for the first recognized words after Vosk finalizes the wake phrase alone (1.0–8.0 seconds in 0.1-second steps, default 3.0). The setting is saved across restarts and disabled when transcription is off. The overall capture limit remains 10 seconds from wake detection. **Silence timeout** applies in both modes: it controls when Listener returns if Falcon does not respond. With **Portal Listener typed requests** accessibility enabled, the listener transcribes locally and sends the text using Falcon's **Send a message to Alexa** field. Falcon and Amazon then handle the submitted text. Off, the wake phrase opens Falcon's microphone without transcribing the command; wait for Alexa's cue before speaking. If transcription or the field is unavailable, the listener also falls back to Alexa's microphone. The switch takes effect on the next wake and survives reboot.
-
-If Android's Accessibility settings don't list the service, use ADB to append `local.portal.listener/local.portal.listener.Listener$AlexaTextInput` to the colon-separated `enabled_accessibility_services` secure setting, preserving existing entries. Accessibility must also be enabled (`accessibility_enabled` set to `1`). To turn off only typed requests, remove that one entry.
+If Android's Accessibility settings don't list the service, use ADB to append `local.portal.listener/local.portal.listener.Listener$AlexaTextInput` to the colon-separated `enabled_accessibility_services` secure setting, preserving existing entries. Accessibility must also be enabled (`accessibility_enabled` set to `1`). Removing that entry also disables the main-screen badge and automatic display positioning.
 
 Use Windows PowerShell with Android Studio JBR, SDK platform 37, Build Tools 36.0.0 and NDK 30.0.16248370. Check the paths in [build.ps1](build.ps1). The device needs Immortal and Amazon Falcon. Falcon's signing certificate is pinned in [Listener.java](Listener.java).
 
@@ -34,6 +45,12 @@ The signed APK already includes the recognizer and model. From this directory, w
     adb shell settings get global overlay_display_devices
     adb install -r PortalListener.apk
     adb shell appops set local.portal.listener GET_USAGE_STATS allow
+
+Optional: to enable **Reset second display to small**, grant the app secure settings write access once:
+
+    adb shell pm grant local.portal.listener android.permission.WRITE_SECURE_SETTINGS
+
+The button recreates the 160x120/120 simulated display at half scale (80×60), then reattaches the indicator. With the typed requests accessibility service connected, a short drag moves the new window to a random left or right edge position in the middle half of the screen. Otherwise, drag the window manually. This briefly interrupts the indicator but preserves the listening preference. Other display configurations are left alone.
 
 Usage access lets Portal Listener detect when an Alexa fullscreen response closes and Alexa returns to its listening screen. The listener checks activity transitions during its own Alexa handoff and does not save them. Without usage access, wake detection still works, but no app opens automatically after the response closes.
 

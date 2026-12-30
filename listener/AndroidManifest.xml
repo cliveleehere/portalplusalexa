@@ -5,6 +5,7 @@
     <uses-permission android:name="android.permission.WAKE_LOCK"/>
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
     <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS"/>
+    <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS"/>
     <application android:label="Portal Listener" android:allowBackup="false" android:icon="@android:drawable/ic_btn_speak_now" android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen">
         <activity android:name=".Listener$Controls" android:exported="true">
             <intent-filter>

@@ -99,7 +99,42 @@ public final class Listener extends Service {
         t.setGravity(Gravity.CENTER);
         return t;
     }
+    static final String WAKE_VOLUME = "wake_volume";
+    static final int DEFAULT_WAKE_VOLUME = 75;
+
+    static class WakeSound {
+        private final SoundPool pool = new SoundPool.Builder().setMaxStreams(1)
+                .setAudioAttributes(new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build()).build();
+        private int sample;
+
+        WakeSound(Context context) {
+            try (android.content.res.AssetFileDescriptor file = context.getAssets().openFd("soft_spring.wav")) {
+                pool.setOnLoadCompleteListener((p, id, status) -> {
+                    if (status == 0) sample = id;
+                    else Log.w(TAG, "Wake sound decode failed: " + status);
+                });
+                pool.load(file, 1);
+            } catch (IOException e) {
+                Log.w(TAG, "Wake sound unavailable", e);
+            }
+        }
+
+        void play(SharedPreferences prefs) {
+            if (sample == 0 || !prefs.getBoolean(TRANSCRIBE_COMMAND, true)) return;
+            float gain = prefs.getInt(WAKE_VOLUME, DEFAULT_WAKE_VOLUME) / 100f;
+            if (gain > 0) pool.play(sample, gain, gain, 1, 0, 1f);
+        }
+        void release() { pool.release(); }
+    }
+
     public static class Controls extends Activity {
+        private WakeSound preview;
+        @Override protected void onDestroy() {
+            preview.release();
+            super.onDestroy();
+        }
         Button toggle;
 
         public void onCreate(Bundle state) {
@@ -147,6 +182,25 @@ public final class Listener extends Service {
             box.addView(transcribe);
             TextView modeHint = label(this, commandModeHint(transcribe.isChecked()), 18);
             box.addView(modeHint);
+            preview = new WakeSound(this);
+            SeekBar volume = new SeekBar(this);
+            volume.setMax(100);
+            volume.setProgress(prefs.getInt(WAKE_VOLUME, DEFAULT_WAKE_VOLUME));
+            volume.setContentDescription("Wake sound volume");
+            volume.setMinimumHeight(Math.round(48 * getResources().getDisplayMetrics().density));
+            TextView volumeLabel = label(this, "Wake sound volume: " + volume.getProgress() + "%", 18);
+            volume.setEnabled(transcribe.isChecked());
+            volumeLabel.setAlpha(transcribe.isChecked() ? 1f : 0.5f);
+            volume.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                public void onProgressChanged(SeekBar bar, int value, boolean fromUser) {
+                    volumeLabel.setText("Wake sound volume: " + value + "%");
+                    if (fromUser) prefs.edit().putInt(WAKE_VOLUME, value).apply();
+                }
+                public void onStartTrackingTouch(SeekBar bar) {}
+                public void onStopTrackingTouch(SeekBar bar) { preview.play(prefs); }
+            });
+            box.addView(volumeLabel);
+            box.addView(volume, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             Button commandWait = new Button(this);
             updateCommandWait(commandWait);
             commandWait.setEnabled(transcribe.isChecked());
@@ -156,6 +210,8 @@ public final class Listener extends Service {
                 prefs.edit().putBoolean(TRANSCRIBE_COMMAND, checked).apply();
                 modeHint.setText(commandModeHint(checked));
                 commandWait.setEnabled(checked);
+                volume.setEnabled(checked);
+                volumeLabel.setAlpha(checked ? 1f : 0.5f);
             });
             Button destination = new Button(this);
             updateDestination(destination);
@@ -165,6 +221,10 @@ public final class Listener extends Service {
             noResponseTimeout.setOnClickListener(v -> chooseNoResponseTimeout(noResponseTimeout));
             box.addView(noResponseTimeout);
             box.addView(destination);
+            Button reset = new Button(this);
+            reset.setText("Reset second display to small");
+            reset.setOnClickListener(v -> resetDisplay(reset));
+            box.addView(reset);
             Button back = new Button(this);
             back.setText("Back to launcher");
             back.setOnClickListener(v -> finish());
@@ -175,9 +235,80 @@ public final class Listener extends Service {
             super.onStart();
             toggle.setText(enabled(this) ? "Pause listening" : "Start listening");
         }
+        private static final String OVERLAY_KEY = "overlay_display_devices";
+        private static final String SMALL_DISPLAY = "160x120/120";
+
+        private void resetDisplay(Button button) {
+            if (checkSelfPermission(android.Manifest.permission.WRITE_SECURE_SETTINGS)
+                    != PackageManager.PERMISSION_GRANTED) {
+                Toast.makeText(this, "Display reset needs the one-time ADB permission. See setup instructions.",
+                        Toast.LENGTH_LONG).show();
+                return;
+            }
+            String current = android.provider.Settings.Global.getString(getContentResolver(), OVERLAY_KEY);
+            if (!android.text.TextUtils.isEmpty(current) && !SMALL_DISPLAY.equals(current)) {
+                Toast.makeText(this, "Different display configuration found. Nothing changed.",
+                        Toast.LENGTH_LONG).show();
+                return;
+            }
+            // Window scale is transient. Recreate just our overlay, then attach to its new display ID.
+            button.setEnabled(false);
+            Handler handler = new Handler(Looper.getMainLooper());
+            int oldId = overlayId(this);
+            if (indicator != null) indicator.finishAndRemoveTask();
+            new Runnable() {
+                boolean restoring;
+                int attempts;
+                @Override public void run() {
+                    try {
+                        if (!restoring) {
+                            if (!android.provider.Settings.Global.putString(getContentResolver(), OVERLAY_KEY, "")) {
+                                finishReset("Could not reset display");
+                                return;
+                            }
+                            restoring = true;
+                        } else if (android.text.TextUtils.isEmpty(
+                                android.provider.Settings.Global.getString(getContentResolver(), OVERLAY_KEY))) {
+                            if (overlayId(Controls.this) == -1 || attempts >= 15) {
+                                if (!android.provider.Settings.Global.putString(getContentResolver(), OVERLAY_KEY, SMALL_DISPLAY)) {
+                                    finishReset("Could not restore display. Tap reset to retry.");
+                                    return;
+                                }
+                            }
+                        } else {
+                            int id = overlayId(Controls.this);
+                            if (id != -1 && id != oldId) {
+                                dock(Controls.this);
+                                // Android always creates the window at (0,0). Wait for it to accept touch.
+                                handler.postDelayed(() -> {
+                                    AlexaTextInput input = textInput;
+                                    if (input == null || overlayId(Controls.this) != id || !hasWindowFocus()
+                                            && (indicator == null || !indicator.hasWindowFocus())) {
+                                        finishReset("Display resized. Drag it to either edge manually.");
+                                        return;
+                                    }
+                                    input.moveSmallDisplay(() -> finishReset("Second display reset to small"),
+                                            () -> finishReset("Display resized. Drag it to either edge manually."));
+                                }, 350);
+                                return;
+                            }
+                        }
+                        if (++attempts < 60) handler.postDelayed(this, 100);
+                        else finishReset("Display unavailable. Tap reset to retry.");
+                    } catch (SecurityException e) {
+                        finishReset("Display reset permission unavailable");
+                    }
+                }
+                void finishReset(String message) {
+                    button.setEnabled(true);
+                    Toast.makeText(Controls.this, message, Toast.LENGTH_LONG).show();
+                }
+            }.run();
+        }
+
         private String commandModeHint(boolean transcribe) {
             return transcribe
-                    ? "Say your command right away or pause briefly after the wake word. Text goes to Falcon."
+                    ? "Say your command right away or after a short pause. The wake word alone does not open Falcon."
                     : "Say the wake word, then wait for Falcon’s cue before speaking.";
         }
         private void startListening() {
@@ -315,13 +446,38 @@ public final class Listener extends Service {
         private static final long SHIFT_INTERVAL_MS = 60_000;
         private static final int GRID_SIZE = 10;
         private static final int POSITION_COUNT = GRID_SIZE * GRID_SIZE;
-        ImageView badge;
+        MicBadge badge;
         TextView pauseLabel;
         FrameLayout frame;
         private final Random random = new Random();
         private int position = random.nextInt(POSITION_COUNT);
         private float jitterX = random.nextFloat(), jitterY = random.nextFloat();
-        boolean badgeVisible;
+        // Both displays use the same opaque artwork, independent of the system icon theme.
+        static class MicBadge extends View {
+            private final android.graphics.Paint ink = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+            MicBadge(Context context) {
+                super(context);
+                setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+            }
+            @Override protected void onDraw(android.graphics.Canvas canvas) {
+                canvas.scale(getWidth() / 64f, getHeight() / 64f);
+                ink.setStyle(android.graphics.Paint.Style.FILL);
+                ink.setColor(0xff062822);
+                canvas.drawCircle(32, 32, 32, ink);
+                ink.setColor(0xffcafff2);
+                canvas.drawCircle(32, 32, 30, ink);
+                ink.setColor(0xff35ffcf);
+                canvas.drawCircle(32, 32, 28, ink);
+                ink.setColor(0xff062822);
+                canvas.drawRoundRect(25, 12, 39, 37, 7, 7, ink);
+                ink.setStrokeWidth(4);
+                ink.setStrokeCap(android.graphics.Paint.Cap.ROUND);
+                ink.setStyle(android.graphics.Paint.Style.STROKE);
+                canvas.drawArc(18, 16, 46, 44, 0, 180, false, ink);
+                canvas.drawLine(32, 44, 32, 51, ink);
+                canvas.drawLine(25, 51, 39, 51, ink);
+            }
+        }
 
         private final Runnable shiftIndicator = new Runnable() {
             @Override public void run() {
@@ -343,25 +499,8 @@ public final class Listener extends Service {
             };
             frame.setBackgroundColor(0xff000000);
             frame.setPadding(dp(4), dp(4), dp(4), dp(4));
-            badge = new ImageView(this) {
-                @Override protected void onMeasure(int widthSpec, int heightSpec) {
-                    int side = Math.min(dp(64), Math.min(MeasureSpec.getSize(widthSpec),
-                            MeasureSpec.getSize(heightSpec)));
-                    setMeasuredDimension(side, side);
-                }
-            };
-            badge.setImageResource(android.R.drawable.ic_btn_speak_now);
-            badge.setAlpha(0f);
-            badge.setColorFilter(0xff062822);
-            badge.setPadding(dp(7), dp(7), dp(7), dp(7));
-            badge.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-            GradientDrawable background = new GradientDrawable();
-            background.setShape(GradientDrawable.OVAL);
-            background.setColor(0xff35ffcf);
-            background.setStroke(dp(2), 0xffcafff2);
-            badge.setBackground(background);
-            frame.addView(badge, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT,
-                    FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.LEFT));
+            badge = new MicBadge(this);
+            frame.addView(badge, new FrameLayout.LayoutParams(dp(64), dp(64), Gravity.TOP | Gravity.LEFT));
             pauseLabel = label(this, "Paused", 18);
             frame.addView(pauseLabel, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT,
                     FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.LEFT));
@@ -382,7 +521,7 @@ public final class Listener extends Service {
 
         @Override public void onDestroy() {
             badge.removeCallbacks(hideBadge);
-            badge.animate().cancel();
+            if (indicator == this && textInput != null) textInput.hideMic();
             if (indicator == this) indicator = null;
             super.onDestroy();
         }
@@ -393,16 +532,17 @@ public final class Listener extends Service {
             badge.removeCallbacks(hideBadge);
             boolean isPaused = paused(this);
             pauseLabel.setVisibility(isPaused ? View.VISIBLE : View.INVISIBLE);
-            badge.setVisibility(isPaused ? View.INVISIBLE : View.VISIBLE);
             if (isPaused) badgeUntil = 0;
-            positionBadge();
             long remaining = badgeUntil - SystemClock.uptimeMillis();
             boolean visible = remaining > 0;
             if (visible) badge.postDelayed(hideBadge, remaining);
-            if (badgeVisible == visible) return;
-            badgeVisible = visible;
-            badge.animate().alpha(visible ? 1f : 0f)
-                    .setDuration(visible ? 90 : 280).start();
+            // Android composites the simulated display at 80% opacity. Prefer the
+            // primary display, retaining the in-activity badge if unavailable.
+            AlexaTextInput input = textInput;
+            boolean onPrimary = visible && input != null && input.showMic();
+            if (!visible && input != null) input.hideMic();
+            badge.setVisibility(visible && !onPrimary ? View.VISIBLE : View.INVISIBLE);
+            positionBadge();
         }
 
         private int dp(int size) {
@@ -419,13 +559,73 @@ public final class Listener extends Service {
     }
 
     public static class AlexaTextInput extends AccessibilityService {
+        // Only invoked immediately after a user-requested reset. The Portal creates
+        // the 160x120 overlay at half scale, with its center at (40,30).
+        void moveSmallDisplay(Runnable success, Runnable failure) {
+            android.graphics.Point screen = new android.graphics.Point();
+            getSystemService(WindowManager.class).getDefaultDisplay().getRealSize(screen);
+            Random random = new Random();
+            int y = screen.y / 4 + random.nextInt(screen.y / 2);
+            android.graphics.Path path = new android.graphics.Path();
+            path.moveTo(40, 30);
+            path.lineTo(random.nextBoolean() ? 1 : screen.x - 2, y);
+            android.accessibilityservice.GestureDescription gesture =
+                    new android.accessibilityservice.GestureDescription.Builder()
+                            .addStroke(new android.accessibilityservice.GestureDescription.StrokeDescription(
+                                    path, 0, 400)).build();
+            if (!dispatchGesture(gesture, new GestureResultCallback() {
+                @Override public void onCompleted(android.accessibilityservice.GestureDescription g) {
+                    success.run();
+                }
+                @Override public void onCancelled(android.accessibilityservice.GestureDescription g) {
+                    failure.run();
+                }
+            }, null)) failure.run();
+        }
+
+        private View mic;
+        private final Random micRandom = new Random();
+        private int lastMicSlot = -1;
+        boolean showMic() {
+            if (mic != null) return true;
+            int size = Math.round(48 * getResources().getDisplayMetrics().density);
+            WindowManager.LayoutParams params = new WindowManager.LayoutParams(size, size,
+                    WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+                    android.graphics.PixelFormat.TRANSLUCENT);
+            params.gravity = Gravity.TOP | Gravity.RIGHT;
+            // Pick a different 48dp cell each time, not just a few pixels of jitter.
+            final int columns = 3, slots = columns * 2;
+            int slot = micRandom.nextInt(lastMicSlot < 0 ? slots : slots - 1);
+            if (lastMicSlot >= 0 && slot >= lastMicSlot) slot++;
+            params.x = size / 2 + (slot % columns) * size;
+            params.y = size / 2 + (slot / columns) * size;
+            View view = new Indicator.MicBadge(this);
+            try {
+                getSystemService(WindowManager.class).addView(view, params);
+                mic = view;
+                lastMicSlot = slot;
+                return true;
+            } catch (WindowManager.BadTokenException | SecurityException e) {
+                Log.w(TAG, "Using simulated display for microphone badge", e);
+                return false;
+            }
+        }
+        void hideMic() {
+            if (mic == null) return;
+            getSystemService(WindowManager.class).removeViewImmediate(mic);
+            mic = null;
+        }
         @Override protected void onServiceConnected() {
             textInput = this;
+            if (indicator != null) indicator.updateBadge();
         }
         @Override public void onAccessibilityEvent(AccessibilityEvent event) {}
         @Override public void onInterrupt() {}
         @Override public void onDestroy() {
+            hideMic();
             if (textInput == this) textInput = null;
+            if (indicator != null) indicator.updateBadge();
             super.onDestroy();
         }
 
@@ -465,11 +665,12 @@ public final class Listener extends Service {
         }
     }
 
+    private WakeSound wakeSound;
     void confirmWake() {
         if (!running || paused(this)) return;
         badgeUntil = SystemClock.uptimeMillis() + 1500;
         if (indicator != null) indicator.updateBadge();
-        audio.playSoundEffect(AudioManager.FX_KEYPRESS_RETURN, 0.25f);
+        wakeSound.play(getSharedPreferences("state", MODE_PRIVATE));
     }
 
     void show(String s) {
@@ -478,15 +679,22 @@ public final class Listener extends Service {
         Log.i(TAG, s);
     }
     // Portal firmware silences recorders without a visible activity.
-    static void dock(Context context) {
+    static int overlayId(Context context) {
         for (Display d : context.getSystemService(DisplayManager.class).getDisplays()) {
             if (!d.getName().equals("Overlay #1") || d.getMode().getPhysicalWidth() != 160
                     || d.getMode().getPhysicalHeight() != 120) continue;
-            context.startActivity(new Intent(context, Indicator.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-                    ActivityOptions.makeBasic().setLaunchDisplayId(d.getDisplayId()).toBundle());
+            return d.getDisplayId();
+        }
+        return -1;
+    }
+    static void dock(Context context) {
+        int id = overlayId(context);
+        if (id == -1) {
+            Log.w(TAG, "Display missing");
             return;
         }
-        Log.w(TAG, "Display missing");
+        context.startActivity(new Intent(context, Indicator.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                ActivityOptions.makeBasic().setLaunchDisplayId(id).toBundle());
     }
     final BroadcastReceiver done = new BroadcastReceiver() {
         public void onReceive(Context c, Intent i) { finishTurn(); }
@@ -499,6 +707,7 @@ public final class Listener extends Service {
                 .setContentTitle("Portal Listener").setContentText("Local wake detection enabled")
                 .setOngoing(true).build());
         audio = getSystemService(AudioManager.class);
+        wakeSound = new WakeSound(this);
         audio.registerAudioRecordingCallback(recordingChanges, main);
         registerReceiver(done, new IntentFilter(FALCON + ".TURN_DONE"), "amazon.speech.permission.END_LISTEN_STATE", main);
         if (!enabled(this)) { stopSelf(); return; }
@@ -512,6 +721,7 @@ public final class Listener extends Service {
         running = false;
         badgeUntil = 0;
         main.removeCallbacksAndMessages(null);
+        wakeSound.release();
         audio.unregisterAudioRecordingCallback(recordingChanges);
         releaseScreenWake();
         unregisterReceiver(done);
@@ -815,7 +1025,7 @@ public final class Listener extends Service {
             if (speech != 0) close(speech);
         }
     }
-    // Null means no wake, an empty string means wake without a typed request.
+    // Null skips handoff. Only microphone mode returns an empty request.
     String capture(long decoder, long speech) throws JSONException {
         SharedPreferences prefs = getSharedPreferences("state", MODE_PRIVATE);
         int mono=AudioFormat.CHANNEL_IN_MONO, pcm=AudioFormat.ENCODING_PCM_16BIT;
@@ -856,9 +1066,14 @@ public final class Listener extends Service {
                 String result = feed(decoder, samples, count, true);
                 if (result != null && match(result, prefs.getBoolean(ALLOW_SHORT_WAKE, true))) {
                     main.post(this::confirmWake);
-                    if (!prefs.getBoolean(TRANSCRIBE_COMMAND, true) || speech == 0 || textInput == null)
-                        return "";
-                    return transcribe(recorder, speech, recent, buffered, samples);
+                    if (!prefs.getBoolean(TRANSCRIBE_COMMAND, true)) return "";
+                    if (speech == 0) return null;
+                    String command = transcribe(recorder, speech, recent, buffered, samples);
+                    if (command != null) return command;
+                    // Re-arm immediately without replaying the previous wake or reopening the mic.
+                    reset(decoder);
+                    buffered = 0;
+                    silent = 0;
                 }
             }
             return null;
@@ -883,7 +1098,8 @@ public final class Listener extends Service {
                     String text = decoded.optString("text").trim();
                     if (text.matches("(?:hey )?alexa .+"))
                         return text.replaceFirst("^(?:hey )?alexa +", "");
-                    if (!wakeOnly && text.matches("(?:hey )?alexa")) {
+                    if (text.matches("(?:hey )?alexa")) {
+                        commandStarted = false;
                         // Vosk can end the first segment during a pause after the wake word.
                         // Keep the mic for the next segment instead of starting Falcon mid-command.
                         wakeOnly = true;
@@ -891,8 +1107,7 @@ public final class Listener extends Service {
                     } else if (wakeOnly && !text.isEmpty()) {
                         return text;
                     } else if (!text.isEmpty()) {
-                        Log.i(TAG, "No typed command after wake; using microphone");
-                        return "";
+                        return null;
                     } else {
                         commandStarted = false;
                     }
@@ -903,11 +1118,10 @@ public final class Listener extends Service {
             if (!running || SystemClock.elapsedRealtime() < yieldMicUntil
                     || (frames % 4 == 0 && occupied(recorder))) return null;
             int count = recorder.read(samples, 0, samples.length);
-            if (count <= 0) return "";
+            if (count <= 0) return null;
             if (SystemClock.elapsedRealtime() < yieldMicUntil) return null;
             result = feed(speech, samples, count, wakeOnly && !commandStarted);
         }
-        Log.i(TAG, "Typed capture timed out; using microphone");
-        return "";
+        return null;
     }
 }

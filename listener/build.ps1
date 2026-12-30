@@ -26,7 +26,7 @@ if ($LASTEXITCODE) {throw 'Java build failed'}
 if ($LASTEXITCODE) {throw 'D8 failed'}
 & "$bt/aapt2.exe" compile --dir "$src/res" -o compiled-res.zip
 if ($LASTEXITCODE) {throw 'Resource compilation failed'}
-& "$bt/aapt2.exe" link -I $jar --manifest "$src/AndroidManifest.xml" -o unsigned.apk compiled-res.zip
+& "$bt/aapt2.exe" link -I $jar --manifest "$src/AndroidManifest.xml" -A "$src/sounds" -0 wav -o unsigned.apk compiled-res.zip
 if ($LASTEXITCODE) {throw 'Manifest failed'}
 & "$bt/aapt.exe" add unsigned.apk classes.dex lib/arm64-v8a/libvosk.so lib/arm64-v8a/liblistener.so assets/model.zip
 if ($LASTEXITCODE) {throw 'Packaging failed'}
