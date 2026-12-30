@@ -26,6 +26,9 @@ public final class Listener extends Service {
     static final String MIC = "android.permission.RECORD_AUDIO";
     static final String ALLOW_SHORT_WAKE = "allow_short_wake";
     static final String TRANSCRIBE_COMMAND = "transcribe_command";
+    static final String COMMAND_WAIT = "command_wait_tenths";
+    static final int MIN_COMMAND_WAIT = 10, MAX_COMMAND_WAIT = 80;
+    static final int FRAMES_PER_SECOND = 10;
     static final String HOME = "com.immortal.launcher", SIM = FALCON + ".SIMActivity";
     static final String AFTER_ALEXA = "after_alexa_package", NO_RESPONSE_TIMEOUT = "no_response_timeout_seconds";
     static final int DEFAULT_NO_RESPONSE_TIMEOUT = 12, MIN_NO_RESPONSE_TIMEOUT = 3,
@@ -39,12 +42,10 @@ public final class Listener extends Service {
     static native void close(long handle);
     static volatile String status = "Starting";
     static Indicator indicator;
-    static Listener activeListener;
+    static long badgeUntil;
     static volatile AlexaTextInput textInput;
     final Handler main = new Handler(Looper.getMainLooper());
-    volatile boolean running, waiting, capturing;
-    volatile boolean hearingSound;
-    long lastAudibleFrame;
+    volatile boolean running, waiting;
     AudioManager audio;
     volatile int listenerSession;
     volatile long yieldMicUntil;
@@ -73,8 +74,19 @@ public final class Listener extends Service {
         return Math.max(MIN_NO_RESPONSE_TIMEOUT, Math.min(MAX_NO_RESPONSE_TIMEOUT,
                 c.getSharedPreferences("state", 0).getInt(NO_RESPONSE_TIMEOUT, DEFAULT_NO_RESPONSE_TIMEOUT)));
     }
+    static int commandWaitTenths(Context c) {
+        SharedPreferences prefs = c.getSharedPreferences("state", 0);
+        int previousSeconds = prefs.getInt("command_wait_seconds", 3);
+        return Math.max(MIN_COMMAND_WAIT, Math.min(MAX_COMMAND_WAIT,
+                prefs.getInt(COMMAND_WAIT, previousSeconds * 10)));
+    }
     static void start(Context c) {
         if (enabled(c)) c.startForegroundService(new Intent(c, Listener.class));
+        else if (paused(c)) dock(c);
+    }
+    static boolean paused(Context c) {
+        // An unconfigured installation is not an explicit pause.
+        return !c.getSharedPreferences("state", 0).getBoolean("enabled", true);
     }
     public static class Boot extends BroadcastReceiver {
         public void onReceive(Context c, Intent i) { start(c); }
@@ -95,7 +107,14 @@ public final class Listener extends Service {
             LinearLayout box = new LinearLayout(this);
             box.setOrientation(LinearLayout.VERTICAL);
             box.setGravity(Gravity.CENTER);
-            box.setBackgroundColor(0xff101923);
+            LinearLayout row = new LinearLayout(this);
+            row.setBackgroundColor(0xff101923);
+            ScrollView scroll = new ScrollView(this);
+            scroll.setFillViewport(true);
+            scroll.addView(box);
+            row.addView(new Space(this), new LinearLayout.LayoutParams(0, 0, 1));
+            row.addView(scroll, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1));
+            row.addView(new Space(this), new LinearLayout.LayoutParams(0, 0, 1));
             box.addView(label(this, "Portal Listener", 38));
             box.addView(label(this, "\nWake detection stays on this device. Amazon handles your request.\n", 21));
             toggle = new Button(this);
@@ -128,23 +147,29 @@ public final class Listener extends Service {
             box.addView(transcribe);
             TextView modeHint = label(this, commandModeHint(transcribe.isChecked()), 18);
             box.addView(modeHint);
+            Button commandWait = new Button(this);
+            updateCommandWait(commandWait);
+            commandWait.setEnabled(transcribe.isChecked());
+            commandWait.setOnClickListener(v -> chooseCommandWait(commandWait));
+            box.addView(commandWait);
             transcribe.setOnCheckedChangeListener((button, checked) -> {
                 prefs.edit().putBoolean(TRANSCRIBE_COMMAND, checked).apply();
                 modeHint.setText(commandModeHint(checked));
+                commandWait.setEnabled(checked);
             });
             Button destination = new Button(this);
             updateDestination(destination);
             destination.setOnClickListener(v -> chooseDestination(destination));
-            box.addView(destination);
             Button noResponseTimeout = new Button(this);
             updateNoResponseTimeout(noResponseTimeout);
             noResponseTimeout.setOnClickListener(v -> chooseNoResponseTimeout(noResponseTimeout));
             box.addView(noResponseTimeout);
+            box.addView(destination);
             Button back = new Button(this);
             back.setText("Back to launcher");
             back.setOnClickListener(v -> finish());
             box.addView(back);
-            setContentView(box);
+            setContentView(row);
         }
         @Override protected void onStart() {
             super.onStart();
@@ -152,7 +177,7 @@ public final class Listener extends Service {
         }
         private String commandModeHint(boolean transcribe) {
             return transcribe
-                    ? "Say the wake word and command together. The text is sent to Falcon."
+                    ? "Say your command right away or pause briefly after the wake word. Text goes to Falcon."
                     : "Say the wake word, then wait for Falcon’s cue before speaking.";
         }
         private void startListening() {
@@ -228,21 +253,43 @@ public final class Listener extends Service {
             background.setCornerRadius(24 * getResources().getDisplayMetrics().density);
             picker.getWindow().setBackgroundDrawable(background);
         }
+        void updateCommandWait(Button button) {
+            int tenths = commandWaitTenths(this);
+            button.setText("Wait after wake word: " + formatTenths(tenths)
+                    + (tenths == 10 ? " second" : " seconds"));
+        }
+        static String formatTenths(int tenths) {
+            return (tenths / 10) + "." + (tenths % 10);
+        }
+        void chooseCommandWait(Button button) {
+            chooseSeconds("Wait for command (seconds)", COMMAND_WAIT, MIN_COMMAND_WAIT,
+                    MAX_COMMAND_WAIT, commandWaitTenths(this), () -> updateCommandWait(button));
+        }
         void updateNoResponseTimeout(Button button) {
             button.setText("Silence timeout: " + noResponseTimeoutSeconds(this) + " seconds");
         }
         void chooseNoResponseTimeout(Button button) {
+            chooseSeconds("Return if Alexa is silent", NO_RESPONSE_TIMEOUT, MIN_NO_RESPONSE_TIMEOUT,
+                    MAX_NO_RESPONSE_TIMEOUT, noResponseTimeoutSeconds(this), () -> updateNoResponseTimeout(button));
+        }
+        void chooseSeconds(String title, String key, int min, int max, int current, Runnable refresh) {
             NumberPicker seconds = new NumberPicker(this);
-            seconds.setMinValue(MIN_NO_RESPONSE_TIMEOUT);
-            seconds.setMaxValue(MAX_NO_RESPONSE_TIMEOUT);
-            seconds.setValue(noResponseTimeoutSeconds(this));
+            seconds.setMinValue(min);
+            seconds.setMaxValue(max);
+            if (COMMAND_WAIT.equals(key)) {
+                String[] labels = new String[max - min + 1];
+                for (int i = min; i <= max; i++) labels[i - min] = formatTenths(i);
+                seconds.setDisplayedValues(labels);
+                seconds.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
+            }
+            seconds.setValue(current);
             AlertDialog picker = new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
-                    .setTitle("Return if Alexa is silent")
+                    .setTitle(title)
                     .setView(seconds)
                     .setPositiveButton("Save", (dialog, which) -> {
-                        getSharedPreferences("state", 0).edit()
-                                .putInt(NO_RESPONSE_TIMEOUT, seconds.getValue()).apply();
-                        updateNoResponseTimeout(button);
+                        seconds.clearFocus();
+                        getSharedPreferences("state", 0).edit().putInt(key, seconds.getValue()).apply();
+                        refresh.run();
                     })
                     .setNegativeButton(android.R.string.cancel, null).show();
             GradientDrawable background = new GradientDrawable();
@@ -256,7 +303,11 @@ public final class Listener extends Service {
         void setEnabled(boolean on) {
             getSharedPreferences("state", 0).edit().putBoolean("enabled", on).apply();
             if (on) start(this);
-            else stopService(new Intent(this, Listener.class));
+            else {
+                stopService(new Intent(this, Listener.class));
+                if (indicator == null) dock(this);
+            }
+            if (indicator != null) indicator.updateBadge();
             toggle.setText(on ? "Pause listening" : "Start listening");
         }
     }
@@ -264,9 +315,8 @@ public final class Listener extends Service {
         private static final long SHIFT_INTERVAL_MS = 60_000;
         private static final int GRID_SIZE = 10;
         private static final int POSITION_COUNT = GRID_SIZE * GRID_SIZE;
-        TextView text;
         ImageView badge;
-        LinearLayout contents;
+        TextView pauseLabel;
         FrameLayout frame;
         private final Random random = new Random();
         private int position = random.nextInt(POSITION_COUNT);
@@ -278,8 +328,8 @@ public final class Listener extends Service {
                 position = (position + 1 + random.nextInt(POSITION_COUNT - 1)) % POSITION_COUNT;
                 jitterX = random.nextFloat();
                 jitterY = random.nextFloat();
-                positionContents();
-                contents.postDelayed(this, SHIFT_INTERVAL_MS);
+                positionBadge();
+                badge.postDelayed(this, SHIFT_INTERVAL_MS);
             }
         };
 
@@ -288,70 +338,83 @@ public final class Listener extends Service {
             frame = new FrameLayout(this) {
                 @Override protected void onLayout(boolean changed, int left, int top, int right, int bottom) {
                     super.onLayout(changed, left, top, right, bottom);
-                    positionContents();
+                    positionBadge();
                 }
             };
             frame.setBackgroundColor(0xff000000);
             frame.setPadding(dp(4), dp(4), dp(4), dp(4));
-            contents = new LinearLayout(this);
-            contents.setOrientation(LinearLayout.VERTICAL);
-            contents.setGravity(Gravity.CENTER_HORIZONTAL);
-            text = label(this, status, 14);
-            text.setTextColor(0xff49796e);
-            contents.addView(text);
-
-            badge = new ImageView(this);
+            badge = new ImageView(this) {
+                @Override protected void onMeasure(int widthSpec, int heightSpec) {
+                    int side = Math.min(dp(64), Math.min(MeasureSpec.getSize(widthSpec),
+                            MeasureSpec.getSize(heightSpec)));
+                    setMeasuredDimension(side, side);
+                }
+            };
             badge.setImageResource(android.R.drawable.ic_btn_speak_now);
             badge.setAlpha(0f);
-            badge.setColorFilter(0xff91ddcf);
-            badge.setPadding(dp(5), dp(5), dp(5), dp(5));
+            badge.setColorFilter(0xff062822);
+            badge.setPadding(dp(7), dp(7), dp(7), dp(7));
             badge.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
             GradientDrawable background = new GradientDrawable();
             background.setShape(GradientDrawable.OVAL);
-            background.setColor(0xd9222c2b);
-            background.setStroke(dp(1), 0xff487970);
+            background.setColor(0xff35ffcf);
+            background.setStroke(dp(2), 0xffcafff2);
             badge.setBackground(background);
-            contents.addView(badge, new LinearLayout.LayoutParams(dp(42), dp(42)));
-
-            frame.addView(contents, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT,
+            frame.addView(badge, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.LEFT));
+            pauseLabel = label(this, "Paused", 18);
+            frame.addView(pauseLabel, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT,
                     FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.LEFT));
             setContentView(frame);
             indicator = this;
-            refreshListeningBadge();
+            updateBadge();
         }
 
         @Override protected void onStart() {
             super.onStart();
-            contents.postDelayed(shiftIndicator, SHIFT_INTERVAL_MS);
+            badge.postDelayed(shiftIndicator, SHIFT_INTERVAL_MS);
         }
 
         @Override protected void onStop() {
-            contents.removeCallbacks(shiftIndicator);
+            badge.removeCallbacks(shiftIndicator);
             super.onStop();
         }
 
         @Override public void onDestroy() {
+            badge.removeCallbacks(hideBadge);
             badge.animate().cancel();
             if (indicator == this) indicator = null;
             super.onDestroy();
         }
 
-        private void setListeningBadge(boolean visible) {
+        private final Runnable hideBadge = this::updateBadge;
+
+        private void updateBadge() {
+            badge.removeCallbacks(hideBadge);
+            boolean isPaused = paused(this);
+            pauseLabel.setVisibility(isPaused ? View.VISIBLE : View.INVISIBLE);
+            badge.setVisibility(isPaused ? View.INVISIBLE : View.VISIBLE);
+            if (isPaused) badgeUntil = 0;
+            positionBadge();
+            long remaining = badgeUntil - SystemClock.uptimeMillis();
+            boolean visible = remaining > 0;
+            if (visible) badge.postDelayed(hideBadge, remaining);
             if (badgeVisible == visible) return;
             badgeVisible = visible;
-            badge.animate().alpha(visible ? 0.78f : 0f)
-                    .setDuration(visible ? 160 : 280).start();
+            badge.animate().alpha(visible ? 1f : 0f)
+                    .setDuration(visible ? 90 : 280).start();
         }
 
         private int dp(int size) {
             return Math.round(size * getResources().getDisplayMetrics().density);
         }
 
-        private void positionContents() {
-            int travelX = Math.max(0, frame.getWidth() - frame.getPaddingRight() - contents.getRight());
-            int travelY = Math.max(0, frame.getHeight() - frame.getPaddingBottom() - contents.getBottom());
-            contents.setTranslationX(travelX * (position % GRID_SIZE + jitterX) / GRID_SIZE);
-            contents.setTranslationY(travelY * (position / GRID_SIZE + jitterY) / GRID_SIZE);
+        private void positionBadge() {
+            View content = pauseLabel.getVisibility() == View.VISIBLE ? pauseLabel : badge;
+            int travelX = Math.max(0, frame.getWidth() - frame.getPaddingRight() - content.getRight());
+            int travelY = Math.max(0, frame.getHeight() - frame.getPaddingBottom() - content.getBottom());
+            content.setTranslationX(travelX * (position % GRID_SIZE + jitterX) / GRID_SIZE);
+            content.setTranslationY(travelY * (position / GRID_SIZE + jitterY) / GRID_SIZE);
         }
     }
 
@@ -402,41 +465,28 @@ public final class Listener extends Service {
         }
     }
 
-    static void refreshListeningBadge() {
-        if (indicator == null) return;
-        Listener listener = activeListener;
-        indicator.setListeningBadge(listener != null && listener.capturing && listener.hearingSound);
+    void confirmWake() {
+        if (!running || paused(this)) return;
+        badgeUntil = SystemClock.uptimeMillis() + 1500;
+        if (indicator != null) indicator.updateBadge();
+        audio.playSoundEffect(AudioManager.FX_KEYPRESS_RETURN, 0.25f);
     }
 
-    // Meter the same PCM frames we already read; this doesn't affect recognition.
-    void meterSpeech(short[] samples, int count) {
-        if (textInput == null) return;
-        long energy = 0;
-        for (int i = 0; i < count; i++) energy += samples[i] * samples[i];
-        long now = SystemClock.uptimeMillis();
-        if (energy >= 250L * 250 * count) lastAudibleFrame = now;
-        // Stay steady through brief gaps between words instead of pulsing syllable by syllable.
-        boolean audible = lastAudibleFrame != 0 && now - lastAudibleFrame < 350;
-        if (audible == hearingSound) return;
-        hearingSound = audible;
-        main.post(Listener::refreshListeningBadge);
-    }
     void show(String s) {
         if (s.equals(status)) return;
         status = s;
         Log.i(TAG, s);
-        main.post(() -> { if (indicator != null) indicator.text.setText(s); });
     }
     // Portal firmware silences recorders without a visible activity.
-    void dock() {
-        for (Display d : getSystemService(DisplayManager.class).getDisplays()) {
+    static void dock(Context context) {
+        for (Display d : context.getSystemService(DisplayManager.class).getDisplays()) {
             if (!d.getName().equals("Overlay #1") || d.getMode().getPhysicalWidth() != 160
                     || d.getMode().getPhysicalHeight() != 120) continue;
-            startActivity(new Intent(this, Indicator.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            context.startActivity(new Intent(context, Indicator.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
                     ActivityOptions.makeBasic().setLaunchDisplayId(d.getDisplayId()).toBundle());
             return;
         }
-        show("Display missing");
+        Log.w(TAG, "Display missing");
     }
     final BroadcastReceiver done = new BroadcastReceiver() {
         public void onReceive(Context c, Intent i) { finishTurn(); }
@@ -453,21 +503,22 @@ public final class Listener extends Service {
         registerReceiver(done, new IntentFilter(FALCON + ".TURN_DONE"), "amazon.speech.permission.END_LISTEN_STATE", main);
         if (!enabled(this)) { stopSelf(); return; }
         running = true;
-        activeListener = this;
-        dock();
+        dock(this);
         new Thread(this::listen, "WakeAudio").start();
     }
     public int onStartCommand(Intent i, int f, int id) { return START_STICKY; }
     public IBinder onBind(Intent i) { return null; }
     public void onDestroy() {
         running = false;
-        if (activeListener == this) activeListener = null;
+        badgeUntil = 0;
         main.removeCallbacksAndMessages(null);
         audio.unregisterAudioRecordingCallback(recordingChanges);
-        refreshListeningBadge();
         releaseScreenWake();
         unregisterReceiver(done);
-        if (indicator != null) indicator.finishAndRemoveTask();
+        if (indicator != null) {
+            if (paused(this)) indicator.updateBadge();
+            else indicator.finishAndRemoveTask();
+        }
         super.onDestroy();
     }
     boolean signed(String name, String hex) {
@@ -607,7 +658,7 @@ public final class Listener extends Service {
     void awaitScreen(long deadline) {
         if (!running || !waiting || screenWake == null) return;
         if (screenReady()) {
-            // Falcon needs extra time to resume after the display wakes.
+            // Give Falcon's text field extra time to resume after the display wakes.
             launchAlexa(900);
         } else if (SystemClock.uptimeMillis() < deadline) {
             main.postDelayed(() -> awaitScreen(deadline), 100);
@@ -635,11 +686,15 @@ public final class Listener extends Service {
             int silenceSeconds = noResponseTimeoutSeconds(this);
             presentationDeadline = SystemClock.elapsedRealtime() + Math.max(30, silenceSeconds) * 1000L;
             main.postDelayed(checkPresentation, 750);
-            textDeadline = SystemClock.uptimeMillis() + listenDelay + 1400;
-            main.postDelayed(deliverRequest, listenDelay);
             main.postDelayed(timeout,12000);
             if (!responseInProgress)
                 main.postDelayed(noResponseTimeout, silenceSeconds * 1000L);
+            if (pendingRequest.isEmpty() && !getSharedPreferences("state", 0).getBoolean(TRANSCRIBE_COMMAND, true)) {
+                deliverRequest();
+            } else {
+                textDeadline = SystemClock.uptimeMillis() + listenDelay + 1400;
+                main.postDelayed(deliverRequest, listenDelay);
+            }
         } catch (ActivityNotFoundException | SecurityException e) {
             Log.w(TAG,"Alexa unavailable",e);
             finishTurn();
@@ -770,9 +825,7 @@ public final class Listener extends Service {
             listenerSession = recorder.getAudioSessionId();
             recorder.startRecording();
             if (recorder.getRecordingState()!=AudioRecord.RECORDSTATE_RECORDING) return null;
-            capturing = true;
-            main.post(Listener::refreshListeningBadge);
-            short[] samples=new short[1600];
+            short[] samples=new short[16000 / FRAMES_PER_SECOND];
             short[] recent = new short[48000];
             int buffered = 0;
             int silent=0, frames=0;
@@ -785,14 +838,13 @@ public final class Listener extends Service {
                 int count=recorder.read(samples,0,samples.length);
                 if (count<=0) return null;
                 if (SystemClock.elapsedRealtime() < yieldMicUntil) return null;
-                meterSpeech(samples, count);
                 silent+=count;
                 for (int i=0;i<count;i++) if (samples[i]!=0) { silent=0; break; }
                 if (silent>=80000) {
                     show("Retrying");
                     if (SystemClock.elapsedRealtime()-lastDock>30000) {
                         lastDock=SystemClock.elapsedRealtime();
-                        main.post(this::dock);
+                        main.post(() -> dock(this));
                     }
                     return null;
                 }
@@ -803,6 +855,7 @@ public final class Listener extends Service {
                 buffered = retained + count;
                 String result = feed(decoder, samples, count, true);
                 if (result != null && match(result, prefs.getBoolean(ALLOW_SHORT_WAKE, true))) {
+                    main.post(this::confirmWake);
                     if (!prefs.getBoolean(TRANSCRIBE_COMMAND, true) || speech == 0 || textInput == null)
                         return "";
                     return transcribe(recorder, speech, recent, buffered, samples);
@@ -810,11 +863,7 @@ public final class Listener extends Service {
             }
             return null;
         } finally {
-            capturing = false;
-            hearingSound = false;
-            lastAudibleFrame = 0;
             recorder.release();
-            main.post(Listener::refreshListeningBadge);
         }
     }
 
@@ -838,7 +887,7 @@ public final class Listener extends Service {
                         // Vosk can end the first segment during a pause after the wake word.
                         // Keep the mic for the next segment instead of starting Falcon mid-command.
                         wakeOnly = true;
-                        commandStartDeadline = frames + 16;
+                        commandStartDeadline = frames + commandWaitTenths(this) * FRAMES_PER_SECOND / 10;
                     } else if (wakeOnly && !text.isEmpty()) {
                         return text;
                     } else if (!text.isEmpty()) {
@@ -856,7 +905,6 @@ public final class Listener extends Service {
             int count = recorder.read(samples, 0, samples.length);
             if (count <= 0) return "";
             if (SystemClock.elapsedRealtime() < yieldMicUntil) return null;
-            meterSpeech(samples, count);
             result = feed(speech, samples, count, wakeOnly && !commandStarted);
         }
         Log.i(TAG, "Typed capture timed out; using microphone");
