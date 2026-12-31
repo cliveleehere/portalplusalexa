@@ -17,9 +17,15 @@ Say **Alexa** or **Hey Alexa**. The mic badge appears after wake detection: mint
 
 **Wake sensitivity** defaults to Normal (75%). Open [Listener diagnostics](listener/README.md#wake-sensitivity-and-diagnostics) to check mic levels, wake scores and command timing before changing sensitivity.
 
-Use **Speech and noise** to tune voice activity, optional noise suppression and echo handling. [Listener diagnostics → Test wake detection](listener/README.md#compare-wake-detectors) compares Standard (Vosk), Personal and Combined on the same audio, without sending test requests to Falcon.
+[Listener diagnostics → Test wake detection](listener/README.md#compare-wake-detectors) compares Standard (Vosk), Personal and Combined on the same audio, without sending test requests to Falcon.
 
 [Train wake word](listener/README.md#train-wake-word-and-report-false-wakes) saves local acoustic examples. Start with five recordings of “Alexa” per named profile. Choose Standard for Vosk alone (default), Personal for independent profile matching, or Combined for both. Tap the mic to cancel a pending request, or hold to report a false wake. If the mic has disappeared, check the timestamp and tap **Mark last wake as false** on the main screen.
+
+## Speech and playback
+
+- **Steady background noise:** Under [Speech and noise](listener/README.md#speech-and-noise), **Software noise suppression** filters microphone audio locally for wake detection and transcription. Start with **Medium** (default). Try **High** for persistent fan noise, or **Low** or **Off** if Listener misses quiet words.
+- **Music playing on the Portal+:** With transcription on, **Command capture → Playback volume while listening** lowers active media to **15%** of its current volume setting after the wake word is detected. Listener restores the volume when capture ends. Set **0%** to mute or **100%** to disable ducking. Ducking does not help Listener hear the initial wake word.
+- **Alexa waking Listener during a reply:** Enable **Speech and noise → Ignore speech playback during replies**. This can also prevent you from interrupting Alexa. It blocks wakes during detected speech playback rather than cancelling echo.
 
 ## Second display
 

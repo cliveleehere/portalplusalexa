@@ -2,7 +2,7 @@
 
 Independent local wake detection for this first-generation Portal+ (Android 9, arm64). Say **Alexa** or **Hey Alexa**, then ask your question. With transcription off, wait for the Alexa cue first. Open **Portal Listener** in Immortal to pause or resume. The preference survives reboot. Boot initialization can take about a minute.
 
-The listener has microphone, foreground service and boot permissions, not internet access. It processes 16 kHz mono samples in memory, does not save recordings or transcripts, and releases the microphone before invoking the installed Amazon Falcon client. Amazon handles the request under your Alexa account settings. False activations are possible. Use the device privacy switch to mute.
+Listener uses microphone, foreground service and boot permissions, plus Android’s audio settings permission to temporarily lower media volume. It has no internet permission. It processes 16 kHz mono samples in memory, does not save recordings or transcripts, and releases the microphone before invoking the installed Amazon Falcon client. Amazon handles the request under your Alexa account settings. False activations are possible. Use the device privacy switch to mute.
 
 ## Wake words and commands
 
@@ -13,6 +13,7 @@ Turn off **Also wake on "Alexa" alone** to require **Hey Alexa**. Both wake phra
 - **Wait after wake word** controls how long Listener waits for the first recognized words after local wake detection. The wake detector accepts a leading unknown sound before the wake phrase and uses the selected confidence threshold for Alexa. Its word timing separates the command from the wake phrase without asking the transcriber to recognize the wake phrase again. Choose 1.0–8.0 seconds in 0.1-second steps (default 3.0). The 10-second command limit starts when the recognizer first detects command words, not at wake detection. Continuing after a pause does not restart the timer.
 - **Command grace period** sets how long to wait after the recognizer finalizes a segment. Choose 0.0–3.0 seconds in 0.1-second steps (default 0.9). A longer grace period accommodates pauses but delays sending; 0.0 removes the fixed grace period. The setting is saved and disabled when transcription is off. Diagnostic logs report wake candidate confidence, timing, stop reasons and text-entry failures, not spoken words or audio.
 - **Wake sound volume** controls the Soft Spring cue (default 75%). Release the slider to preview it. Set it to 0% to mute the cue without changing system volume. Both the slider and the wait setting are disabled when transcription is off.
+- **Playback volume while listening** defaults to 15% of the current Android media volume setting. With transcription on, Listener lowers active media after wake detection and restores it when capture ends, including cancellation and timeout. It leaves manual volume changes alone if the level differs at restore time. Set 100% to disable or 0% to mute. Positive values round to the nearest volume step (minimum one if not muted). Bluetooth A2DP and wired headsets are skipped. This does not cancel echo or help detect the initial wake word. A force-stop during capture can leave media volume low.
 
 ## Custom voice commands
 
@@ -35,7 +36,9 @@ Counts are in memory for this app process. Rejections count candidate events, no
 
 **Voice activity after wake** is on by default in transcription mode. A local detector compares short frames with the recent noise floor and checks for speech-like periodicity. It can extend a wait while recognition catches up, but cannot trigger a wake or submit a command by itself. Background voices can extend a wait. The first half second of live audio after an audible cue is ignored for activity decisions only, not transcription. The 10-second command limit still applies. A zero grace period removes the fixed delay but does not override active speech.
 
-The same mic stream supplies the idle noise estimate. **Request noise suppression** and **Request echo cancellation** opt into Android effects on that stream. Both default to the firmware settings. Check diagnostics for enabled or unavailable effects; enablement does not prove an improvement. **Ignore speech playback during replies** optionally suppresses new wakes while Android reports speech playback after a handoff, until turn completion or 30 seconds. This can block interruptions and other apps’ speech; untagged audio may still get through.
+**Software noise suppression** offers Off, Low, Medium (default) and High. It learns steady background noise by frequency while idle and holds that estimate during command capture and active trials. It works locally on wake detection, training and transcription. It adds 16 ms of delay when enabled. Try Low or Off if quiet words are missed. The live mic meter measures input before this filter; the idle noise floor reflects the filtered stream.
+
+**Ignore speech playback during replies** optionally suppresses new wakes while Android reports speech playback after a handoff, until turn completion or 30 seconds. This can block interruptions and other apps’ speech; untagged audio may still get through.
 
 ## Train wake word and report false wakes
 

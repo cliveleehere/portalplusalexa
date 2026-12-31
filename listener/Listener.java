@@ -124,6 +124,43 @@ public final class Listener extends Service {
     }
     static final String WAKE_VOLUME = "wake_volume";
     static final int DEFAULT_WAKE_VOLUME = 75;
+    static final String PLAYBACK_VOLUME = "playback_volume";
+    static final int DEFAULT_PLAYBACK_VOLUME = 15;
+
+    // Audio focus alone cannot request a specific attenuation on Android 9.
+    // Serialize capture cleanup with service shutdown; never restore twice.
+    private int originalVolume, duckedVolume = -1;
+    private synchronized void lowerPlayback(SharedPreferences prefs) {
+        int percent = prefs.getInt(PLAYBACK_VOLUME, DEFAULT_PLAYBACK_VOLUME);
+        if (!running || percent >= 100 || duckedVolume >= 0) return;
+        try {
+            if (!audio.isMusicActive() || audio.isVolumeFixed() || audio.isBluetoothA2dpOn()
+                    || audio.isWiredHeadsetOn() || audio.getMode() != AudioManager.MODE_NORMAL) return;
+            originalVolume = audio.getStreamVolume(AudioManager.STREAM_MUSIC);
+            int target = percent <= 0 ? 0 : Math.max(1, Math.round(originalVolume * percent / 100f));
+            if (target >= originalVolume) return;
+            audio.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0);
+            duckedVolume = target;
+            Log.i(TAG, "Playback ducked: " + originalVolume + " -> " + target);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Cannot lower playback", e);
+        }
+    }
+
+    private synchronized void restorePlayback() {
+        if (duckedVolume < 0) return;
+        try {
+            if (!audio.isBluetoothA2dpOn() && !audio.isWiredHeadsetOn()
+                    && audio.getStreamVolume(AudioManager.STREAM_MUSIC) == duckedVolume) {
+                audio.setStreamVolume(AudioManager.STREAM_MUSIC, originalVolume, 0);
+                Log.i(TAG, "Playback restored: " + originalVolume);
+            }
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Cannot restore playback", e);
+        } finally {
+            duckedVolume = -1;
+        }
+    }
 
     static class WakeSound {
         private final SoundPool pool = new SoundPool.Builder().setMaxStreams(1)
@@ -265,13 +302,17 @@ public final class Listener extends Service {
 
     static final String GUARD = "ignore_reply_audio";
     volatile long responseGuardUntil;
-    static final String VAD = "voice_activity", NS = "noise_suppress", AEC = "echo_cancel";
+    static final String VAD = "voice_activity";
+    static final String SOFTWARE_NS = "software_noise_level";
+    static int noiseLevel(SharedPreferences prefs) {
+        return Math.max(0, Math.min(3, prefs.getInt(SOFTWARE_NS, 2)));
+    }
     static final int MINT = 0xff35ffcf, BLUE = 0xff64c5ff, AMBER = 0xffffc256;
     static int badgeColor = MINT;
     private int lastColor = MINT;
     private final SpeechLab.Voice voice = new SpeechLab.Voice();
     static volatile int noiseFloor = -60;
-    static volatile String effectsStatus = "No active recorder";
+    static volatile String filterStatus = "No active recorder";
     static volatile Benchmark benchmark;
 
     private void color(int value) {
@@ -285,40 +326,11 @@ public final class Listener extends Service {
         });
     }
 
-    static class Effects {
-        android.media.audiofx.AudioEffect ns, aec;
-        int flags = -1;
-        private android.media.audiofx.AudioEffect enable(int session, boolean echo) {
-            android.media.audiofx.AudioEffect effect = null;
-            try {
-                effect = echo ? android.media.audiofx.AcousticEchoCanceler.create(session)
-                        : android.media.audiofx.NoiseSuppressor.create(session);
-                if (effect != null && effect.setEnabled(true) == 0 && effect.getEnabled()) return effect;
-            } catch (RuntimeException e) {
-                Log.w(TAG, "Audio processing unavailable: " + e.getClass().getSimpleName());
-            }
-            if (effect != null) effect.release();
-            return null;
-        }
-        void update(SharedPreferences prefs, int session) {
-            int mode = (prefs.getBoolean(NS, false) ? 1 : 0) | (prefs.getBoolean(AEC, false) ? 2 : 0);
-            if (mode == flags) return;
-            release();
-            flags = mode;
-            if ((mode & 1) != 0) ns = enable(session, false);
-            if ((mode & 2) != 0) aec = enable(session, true);
-            effectsStatus = "Noise suppression: " + state(1, ns) + " · Echo: " + state(2, aec);
-            Log.i(TAG, effectsStatus);
-        }
-        String state(int mask, android.media.audiofx.AudioEffect effect) {
-            return (flags & mask) == 0 ? "default" : effect != null ? "enabled" : "unavailable";
-        }
-        void release() {
-            if (ns != null) ns.release();
-            if (aec != null) aec.release();
-            ns = aec = null;
-            effectsStatus = "No active recorder";
-        }
+    private static SpeechLab.Suppressor createFilter(int level) {
+        SpeechLab.Suppressor filter = new SpeechLab.Suppressor(level);
+        filterStatus = "Software noise suppression: " + SpeechLab.Suppressor.LEVELS[level];
+        Log.i(TAG, filterStatus);
+        return filter;
     }
 
     // The UI requests trials; the existing recording thread owns all DSP and counters.
@@ -420,7 +432,7 @@ public final class Listener extends Service {
                         : "\n" + personal.report("Personal") + "\n" + combined.report("Combined"));
                 Arrays.fill(trialAudio, (short)0);
                 Log.i(TAG, "Benchmark " + message + " threshold=" + sensitivity(prefs).percent
-                        + " floor=" + (int)floor + " dBFS " + effectsStatus + " " + summary.replace('\n', ' '));
+                        + " floor=" + (int)floor + " dBFS " + filterStatus + " " + summary.replace('\n', ' '));
             }
             keyword = null;
             request = 0;
@@ -499,11 +511,21 @@ public final class Listener extends Service {
             Switch vad = setting(prefs, VAD, "Voice activity after wake", true);
             vad.setEnabled(prefs.getBoolean(TRANSCRIBE_COMMAND, true));
             box.addView(vad);
-            box.addView(setting(prefs, NS, "Request noise suppression", false));
-            box.addView(setting(prefs, AEC, "Request echo cancellation", false));
+            Button suppression = new Button(this);
+            Runnable refresh = () -> suppression.setText("Software noise suppression: "
+                    + SpeechLab.Suppressor.LEVELS[noiseLevel(prefs)]);
+            refresh.run();
+            suppression.setOnClickListener(v -> profileDialog().setTitle("Software noise suppression")
+                    .setSingleChoiceItems(SpeechLab.Suppressor.LEVELS, noiseLevel(prefs), (dialog, level) -> {
+                        prefs.edit().putInt(SOFTWARE_NS, level).apply();
+                        refresh.run();
+                        dialog.dismiss();
+                    }).show());
+            box.addView(suppression);
+            box.addView(label(this, "Reduces steady background noise. Try Low or Off if quiet words are missed.", 17));
             box.addView(setting(prefs, GUARD, "Ignore speech playback during replies", false));
             box.addView(label(this, "Voice activity helps keep a command open through pauses. "
-                    + "Audio effects depend on the device. Check Listener diagnostics for status.", 17));
+                    + "Ignoring reply playback can prevent you from interrupting Alexa.", 17));
             ScrollView scroll = new ScrollView(this);
             scroll.addView(box);
             AlertDialog dialog = new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
@@ -830,7 +852,7 @@ public final class Listener extends Service {
                     long delay = Diagnostics.speechDelay;
                     details.setText("Threshold: " + sensitivity(prefs).label
                             + "\nNoise floor: " + (fresh ? noiseFloor + " dBFS" : "—")
-                            + "\n" + effectsStatus
+                            + "\n" + filterStatus
                             + "\nAccepted (" + Diagnostics.acceptedCount + "): " + Diagnostics.accepted
                             + "\nRejected (" + Diagnostics.rejectedCount + "): " + Diagnostics.rejected
                             + "\nWake to first command words: " + (delay < 0 ? "—" : delay + " ms")
@@ -999,24 +1021,10 @@ public final class Listener extends Service {
             modeHint.setPadding(0, 0, 0, dp(12));
             commands.addView(modeHint);
             preview = new WakeSound(this);
-            SeekBar volume = new SeekBar(this);
-            volume.setMax(100);
-            volume.setProgress(prefs.getInt(WAKE_VOLUME, DEFAULT_WAKE_VOLUME));
-            volume.setContentDescription("Wake sound volume");
-            volume.setMinimumHeight(Math.round(48 * getResources().getDisplayMetrics().density));
-            TextView volumeLabel = label(this, "Wake sound volume: " + volume.getProgress() + "%", 18);
-            volume.setEnabled(transcribe.isChecked());
-            volumeLabel.setAlpha(transcribe.isChecked() ? 1f : 0.5f);
-            volume.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-                public void onProgressChanged(SeekBar bar, int value, boolean fromUser) {
-                    volumeLabel.setText("Wake sound volume: " + value + "%");
-                    if (fromUser) prefs.edit().putInt(WAKE_VOLUME, value).apply();
-                }
-                public void onStartTrackingTouch(SeekBar bar) {}
-                public void onStopTrackingTouch(SeekBar bar) { preview.play(prefs); }
-            });
-            commands.addView(volumeLabel);
-            commands.addView(volume, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            Runnable refreshCue = volumeSlider(commands, prefs, transcribe, "Wake sound volume",
+                    WAKE_VOLUME, DEFAULT_WAKE_VOLUME);
+            Runnable refreshPlayback = volumeSlider(commands, prefs, transcribe,
+                    "Playback volume while listening", PLAYBACK_VOLUME, DEFAULT_PLAYBACK_VOLUME);
             Button commandWait = new Button(this);
             updateCommandWait(commandWait);
             commandWait.setEnabled(transcribe.isChecked());
@@ -1044,8 +1052,8 @@ public final class Listener extends Service {
                 modeHint.setText(commandModeHint(checked));
                 commandWait.setEnabled(checked);
                 grace.setEnabled(checked);
-                volume.setEnabled(checked);
-                volumeLabel.setAlpha(checked ? 1f : 0.5f);
+                refreshCue.run();
+                refreshPlayback.run();
             });
             Button destination = new Button(this);
             updateDestination(destination);
@@ -1310,6 +1318,32 @@ public final class Listener extends Service {
             background.setCornerRadius(24 * getResources().getDisplayMetrics().density);
             picker.getWindow().setBackgroundDrawable(background);
         }
+        Runnable volumeSlider(LinearLayout commands, SharedPreferences prefs, Switch transcribe,
+                String title, String key, int fallback) {
+            SeekBar volume = new SeekBar(this);
+            volume.setMax(100);
+            volume.setProgress(prefs.getInt(key, fallback));
+            volume.setContentDescription(title);
+            volume.setMinimumHeight(Math.round(48 * getResources().getDisplayMetrics().density));
+            TextView volumeLabel = label(this, title + ": " + volume.getProgress() + "%", 18);
+            Runnable refresh = () -> {
+                volume.setEnabled(transcribe.isChecked());
+                volumeLabel.setAlpha(transcribe.isChecked() ? 1f : 0.5f);
+            };
+            refresh.run();
+            volume.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                public void onProgressChanged(SeekBar bar, int value, boolean fromUser) {
+                    volumeLabel.setText(title + ": " + value + "%");
+                    if (fromUser) prefs.edit().putInt(key, value).apply();
+                }
+                public void onStartTrackingTouch(SeekBar bar) {}
+                public void onStopTrackingTouch(SeekBar bar) { if (WAKE_VOLUME.equals(key)) preview.play(prefs); }
+            });
+            commands.addView(volumeLabel);
+            commands.addView(volume, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            return refresh;
+        }
+
         void updateCommandWait(Button button) {
             int tenths = commandWaitTenths(this);
             button.setText("Wait after wake word: " + formatTenths(tenths)
@@ -1669,6 +1703,7 @@ public final class Listener extends Service {
     public IBinder onBind(Intent i) { return null; }
     public void onDestroy() {
         running = false;
+        restorePlayback();
         currentWake = null;
         detected = null;
         capturingCommand = false;
@@ -2070,14 +2105,13 @@ public final class Listener extends Service {
         // Two seconds of 16 kHz mono PCM16 while Vosk processes the pre-wake audio.
         AudioRecord recorder=new AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION,16000,mono,pcm,
                 Math.max(2 * 16000 * 2,AudioRecord.getMinBufferSize(16000,mono,pcm)*2));
-        Effects effects = new Effects();
         Benchmark activeTest = null;
         PersonalDetector matcher = null;
         int lastMode = -1;
         boolean blockingPlayback = false;
         try {
             listenerSession = recorder.getAudioSessionId();
-            effects.update(prefs, listenerSession);
+            SpeechLab.Suppressor filter = createFilter(noiseLevel(prefs));
             recorder.startRecording();
             if (recorder.getRecordingState()!=AudioRecord.RECORDSTATE_RECORDING) return null;
             short[] samples=new short[16000 / FRAMES_PER_SECOND];
@@ -2104,8 +2138,12 @@ public final class Listener extends Service {
                     }
                     return null;
                 }
-                if (frames % 5 == 0) effects.update(prefs, listenerSession);
+                if (frames % 5 == 0) {
+                    int level = noiseLevel(prefs);
+                    if (level != filter.level) filter = createFilter(level);
+                }
                 Benchmark test = benchmark;
+                filter.process(samples, count, test == null || test.request == 0);
                 if (test != activeTest) {
                     reset(decoder);
                     voice.clearSpeech();
@@ -2175,6 +2213,7 @@ public final class Listener extends Service {
                     lastColor = MINT;
                     boolean transcribing = prefs.getBoolean(TRANSCRIBE_COMMAND, true);
                     WakeEvent event = detected;
+                    if (transcribing) lowerPlayback(prefs);
                     main.post(() -> {
                         confirmWake(transcribing, event);
                         if (!transcribing) main.postDelayed(() -> {
@@ -2187,13 +2226,14 @@ public final class Listener extends Service {
                     try {
                         System.arraycopy(recent, buffered - tail, recent, 0, tail);
                         Diagnostics.phase = "Waiting for command";
-                        command = transcribe(recorder, speech, recent, tail, samples);
+                        command = transcribe(recorder, speech, recent, tail, samples, filter);
                     } catch (JSONException | RuntimeException e) {
                         // JSON exception messages may contain the recognition result.
                         Diagnostics.ended = e.getClass().getSimpleName();
                         Log.w(TAG, "Command capture ended: " + e.getClass().getSimpleName());
                         return null;
                     } finally {
+                        restorePlayback();
                         Diagnostics.phase = null;
                         // End the badge on every exit, including silence, mic loss and decoder errors.
                         main.post(() -> {
@@ -2212,7 +2252,9 @@ public final class Listener extends Service {
                     if (event.cancelled) {
                         // Do not replace a held badge with another wake while reporting feedback.
                         while (running && currentWake == event) {
-                            if (recorder.read(samples, 0, samples.length) <= 0) return null;
+                            int discarded = recorder.read(samples, 0, samples.length);
+                            if (discarded <= 0) return null;
+                            filter.process(samples, discarded, false);
                             if (SystemClock.elapsedRealtime() < yieldMicUntil) return null;
                         }
                         if (detected == event) detected = null;
@@ -2226,7 +2268,7 @@ public final class Listener extends Service {
             return null;
         } finally {
             if (activeTest != null) activeTest.abort();
-            effects.release();
+            filterStatus = "No active recorder";
             recorder.release();
         }
     }
@@ -2240,7 +2282,8 @@ public final class Listener extends Service {
         return command;
     }
 
-    String transcribe(AudioRecord recorder, long speech, short[] recent, int buffered, short[] samples)
+    String transcribe(AudioRecord recorder, long speech, short[] recent, int buffered, short[] samples,
+            SpeechLab.Suppressor filter)
             throws JSONException {
         long start = SystemClock.elapsedRealtime();
         Diagnostics.heldMs = 0;
@@ -2323,6 +2366,7 @@ public final class Listener extends Service {
             if (SystemClock.elapsedRealtime() < yieldMicUntil)
                 return endCapture(start, "microphone yielded", null);
             Diagnostics.measure(samples, count);
+            filter.process(samples, count, false);
             // Ignore the cue for activity decisions only. Never discard command audio.
             talking = vad && (!cue || frames >= 5) && voice.process(samples, count, false);
             if (talking) voiceUntil = frames + 7; // allow a partial result to catch up

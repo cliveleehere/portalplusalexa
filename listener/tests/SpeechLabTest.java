@@ -21,7 +21,41 @@ public class SpeechLabTest {
         return samples;
     }
 
+    static void suppression() {
+        double previous = 1;
+        for (int level = 0; level <= 3; level++) {
+            SpeechLab.Suppressor filter = new SpeechLab.Suppressor(level);
+            Random rng = new Random(31);
+            short[] raw = new short[80000];
+            for (int i = 0; i < raw.length; i++)
+                raw[i] = (short)(200*rng.nextGaussian() + 500*Math.sin(i*Math.PI/64)
+                        + (i >= 64000 ? 3000*Math.sin(i*Math.PI/8) : 0));
+            short[] out = raw.clone();
+            filter.process(out, 64000, true);
+            check(out[64000] == raw[64000], "partial read boundary");
+            short[] command = java.util.Arrays.copyOfRange(raw, 64000, raw.length);
+            filter.process(command, command.length, false);
+            if (level == 0) {
+                check(java.util.Arrays.equals(raw, out), "off bypass");
+                continue;
+            }
+            for (int i = 256; i < 6000; i++) check(out[i] == raw[i-256], "warm-up reconstruction");
+            double before = 0, after = 0, tone = 0;
+            for (int i = 48000; i < 64000; i++) {
+                before += raw[i]*raw[i];
+                after += out[i]*out[i];
+            }
+            for (int i = 1600; i < command.length; i++) tone += command[i]*Math.sin(i*Math.PI/8);
+            check(tone / 7200 > 2700, "preserve foreground during capture");
+            double ratio = Math.sqrt(after/before);
+            check(ratio < previous - .05, "stronger suppression");
+            System.out.println(SpeechLab.Suppressor.LEVELS[level] + " synthetic noise dB: " + 20*Math.log10(ratio));
+            previous = ratio;
+        }
+    }
+
     public static void main(String[] args) {
+        suppression();
         SpeechLab.Voice voice = new SpeechLab.Voice();
         short[] quiet = new short[1600];
         Random r = new Random(24);

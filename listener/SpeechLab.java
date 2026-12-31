@@ -6,6 +6,104 @@ import java.util.Locale;
 /** Audio-thread analysis for mono 16 kHz PCM. No file or network access. */
 final class SpeechLab {
     static final int BLOCK = 320; // 20 ms
+    // Streaming spectral attenuation. Two half-overlapping sine windows reconstruct
+    // unity gain; staging one frame adds 16 ms regardless of AudioRecord read size.
+    static final class Suppressor {
+        static final String[] LEVELS = {"Off", "Low", "Medium", "High"};
+        private static final int N = 256, H = N / 2;
+        private static final double[] MIN_GAIN = {1, .56, .32, .16};
+        private final double[] input = new double[N], window = new double[N];
+        private final double[] re = new double[N], im = new double[N];
+        private final double[] next = new double[H], overlap = new double[H];
+        private final double[] cos = new double[H], sin = new double[H];
+        private final double[] power = new double[H+1], noise = new double[H+1], gain = new double[H+1];
+        private final double[][] minima = new double[5][H+1];
+        private int pos, frames, bucket;
+        final int level;
+
+        Suppressor(int level) {
+            this.level = level;
+            for (int i = 0; i < N; i++) window[i] = Math.sin(Math.PI * (i + .5) / N);
+            for (int i = 0; i < H; i++) {
+                cos[i] = Math.cos(2*Math.PI*i/N);
+                sin[i] = Math.sin(2*Math.PI*i/N);
+            }
+            Arrays.fill(gain, 1);
+            for (double[] row : minima) Arrays.fill(row, Double.POSITIVE_INFINITY);
+        }
+
+        void process(short[] samples, int count, boolean learn) {
+            if (level == 0) return;
+            for (int i = 0; i < count; i++) {
+                input[H+pos] = samples[i];
+                samples[i] = (short)Math.round(Math.max(-32768, Math.min(32767, next[pos])));
+                if (++pos == H) {
+                    frame(learn);
+                    pos = 0;
+                }
+            }
+        }
+
+        private void frame(boolean learn) {
+            for (int i = 0; i < N; i++) re[i] = input[i] * window[i];
+            System.arraycopy(input, H, input, 0, H);
+            Arrays.fill(im, 0);
+            fft(false);
+            // Minimum smoothed power across five 400 ms intervals rejects short
+            // foreground sounds. Allow a warm-up before attenuating anything.
+            for (int k = 0; k <= H; k++) {
+                double p = re[k]*re[k] + im[k]*im[k];
+                power[k] += (frames == 0 ? 1 : .18) * (p - power[k]);
+                if (learn && frames >= 10) {
+                    minima[bucket][k] = Math.min(minima[bucket][k], power[k]);
+                    double floor = minima[bucket][k];
+                    for (double[] row : minima) floor = Math.min(floor, row[k]);
+                    noise[k] = floor;
+                }
+                double target = frames < 50 ? 1 : Math.max(MIN_GAIN[level],
+                        1 - (1 + .25*level)*noise[k] / (1 + power[k]));
+                // Open quickly for speech, close slowly to avoid flutter.
+                gain[k] += (target > gain[k] ? .8 : .12) * (target - gain[k]);
+                re[k] *= gain[k];
+                im[k] *= gain[k];
+                if (k > 0 && k < H) {
+                    re[N-k] = re[k];
+                    im[N-k] = -im[k];
+                }
+            }
+            if (learn && ++frames % 50 == 0) {
+                bucket = (bucket + 1) % minima.length;
+                Arrays.fill(minima[bucket], Double.POSITIVE_INFINITY);
+            }
+            fft(true);
+            for (int i = 0; i < H; i++) {
+                next[i] = overlap[i] + re[i]*window[i]/N;
+                overlap[i] = re[H+i]*window[H+i]/N;
+            }
+        }
+
+        // In-place radix-2 transform, with inverse scaling folded into synthesis.
+        private void fft(boolean inverse) {
+            for (int i = 0; i < N; i++) {
+                int j = Integer.reverse(i) >>> 24;
+                if (i >= j) continue;
+                double t = re[i]; re[i] = re[j]; re[j] = t;
+                t = im[i]; im[i] = im[j]; im[j] = t;
+            }
+            for (int size = 2; size <= N; size *= 2) {
+                for (int start = 0; start < N; start += size) {
+                    for (int j = 0; j < size/2; j++) {
+                        int a = start+j, b = a+size/2, k = j*N/size;
+                        double c = cos[k], s = inverse ? sin[k] : -sin[k];
+                        double x = c*re[b] - s*im[b], y = s*re[b] + c*im[b];
+                        re[b] = re[a]-x; im[b] = im[a]-y;
+                        re[a] += x; im[a] += y;
+                    }
+                }
+            }
+        }
+    }
+
     static final class Voice {
         double floor = -60;
         private int run, hold;
