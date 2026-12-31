@@ -20,7 +20,7 @@ $z=[IO.Compression.ZipFile]::OpenRead("$src/vendor/vosk.aar")
 $z.Dispose()
 & $clang -O2 -shared -fPIC '-Wl,--no-undefined' -o lib/arm64-v8a/liblistener.so "$src/recognizer.c" -Llib/arm64-v8a -lvosk
 if ($LASTEXITCODE) {throw 'JNI build failed'}
-& "$env:JAVA_HOME/bin/javac.exe" --release 8 -classpath $jar -d . "$src/Listener.java"
+& "$env:JAVA_HOME/bin/javac.exe" --release 8 -classpath $jar -d . "$src/Listener.java" "$src/SpeechLab.java" "$src/WakeProfile.java" "$src/VoiceBank.java" "$src/PersonalDetector.java"
 if ($LASTEXITCODE) {throw 'Java build failed'}
 & "$bt/d8.bat" --lib $jar --min-api 28 @(Get-ChildItem local/portal/listener/*.class -Name | ForEach-Object {"local/portal/listener/$_"})
 if ($LASTEXITCODE) {throw 'D8 failed'}

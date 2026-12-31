@@ -10,15 +10,68 @@ Turn off **Also wake on "Alexa" alone** to require **Hey Alexa**. Both wake phra
 
 - **Transcribe full command on (default):** Say the command with the wake phrase or pause briefly. If Listener recognizes only the wake phrase, it waits for a command, then resumes listening without opening Falcon. With **Portal Listener typed requests** enabled in Android Accessibility, recognized commands go to Falcon’s **Send a message to Alexa** field. If text entry is unavailable after a command is recognized, Falcon can open its microphone instead.
 - **Transcribe full command off:** The wake phrase opens Falcon immediately. Wait for Alexa’s cue before speaking.
-- **Wait after wake word** controls how long Listener waits for the first recognized words after local wake detection. The wake detector accepts a leading unknown sound before the wake phrase and requires 0.75 confidence for Alexa. Its word timing separates the command from the wake phrase without asking the transcriber to recognize the wake phrase again. Choose 1.0–8.0 seconds in 0.1-second steps (default 3.0). The 10-second command limit starts when the recognizer first detects command words, not at wake detection. Continuing after a pause does not restart the timer.
-- **Command grace period** sets how long to wait after the recognizer finalizes a segment. Choose 0.0–3.0 seconds in 0.1-second steps (default 0.9). A longer grace period accommodates pauses but delays sending; 0.0 sends immediately. The setting is saved and disabled when transcription is off. Diagnostic logs report wake candidate confidence, timing, stop reasons and text-entry failures, not spoken words or audio.
+- **Wait after wake word** controls how long Listener waits for the first recognized words after local wake detection. The wake detector accepts a leading unknown sound before the wake phrase and uses the selected confidence threshold for Alexa. Its word timing separates the command from the wake phrase without asking the transcriber to recognize the wake phrase again. Choose 1.0–8.0 seconds in 0.1-second steps (default 3.0). The 10-second command limit starts when the recognizer first detects command words, not at wake detection. Continuing after a pause does not restart the timer.
+- **Command grace period** sets how long to wait after the recognizer finalizes a segment. Choose 0.0–3.0 seconds in 0.1-second steps (default 0.9). A longer grace period accommodates pauses but delays sending; 0.0 removes the fixed grace period. The setting is saved and disabled when transcription is off. Diagnostic logs report wake candidate confidence, timing, stop reasons and text-entry failures, not spoken words or audio.
 - **Wake sound volume** controls the Soft Spring cue (default 75%). Release the slider to preview it. Set it to 0% to mute the cue without changing system volume. Both the slider and the wait setting are disabled when transcription is off.
+
+## Wake sensitivity and diagnostics
+
+**Wake sensitivity** controls the Vosk branch in Standard and Combined. It is disabled in Personal. Normal (75%) preserves the original setting. Try Sensitive (65%) or Very sensitive (55%) for missed wakes, or Conservative (85%) for fewer false activations. The choice is saved immediately and does not change the requirement for “Hey” if short wakes are off.
+
+**Listener diagnostics** shows a live RMS mic level in dBFS (closer to zero is louder), wake scores, buffered audio duration, time from wake to first recognized command words, and the previous capture duration and stop reason. The meter uses the existing recording stream only while the panel is open. A dash means there is no recent reading. Opening the panel never starts listening.
+
+Counts are in memory for this app process. Rejections count candidate events, not distinct attempts: partial results are rate-limited and may later become accepted. A wake that never produces an Alexa candidate cannot be counted. No audio or recognized text is stored by diagnostics.
+
+## Speech and noise
+
+**Voice activity after wake** is on by default in transcription mode. A local detector compares short frames with the recent noise floor and checks for speech-like periodicity. It can extend a wait while recognition catches up, but cannot trigger a wake or submit a command by itself. Background voices can extend a wait. The first half second of live audio after an audible cue is ignored for activity decisions only, not transcription. The 10-second command limit still applies. A zero grace period removes the fixed delay but does not override active speech.
+
+The same mic stream supplies the idle noise estimate. **Request noise suppression** and **Request echo cancellation** opt into Android effects on that stream. Both default to the firmware settings. Check diagnostics for enabled or unavailable effects; enablement does not prove an improvement. **Ignore speech playback during replies** optionally suppresses new wakes while Android reports speech playback after a handoff, until turn completion or 30 seconds. This can block interruptions and other apps’ speech; untagged audio may still get through.
+
+## Train wake word and report false wakes
+
+Open **Wake detection → Train wake word · profiles**. Previous examples appear under **Household**. Rename it if the examples are yours, or disable it and create separate profiles if several people used it. Use **Add profile** for each person and tap the profile name to switch who you are editing. Selecting a profile does not disable the others. You can rename, disable, re-enable or delete a profile without removing other people's examples.
+
+With listening on, tap **Record Alexa** and say just “Alexa” once in three seconds. Try 5–10 examples per person at different distances. Use a quiet room: enrollment checks duration, not the word spoken. Normal wake actions are suspended while training. Two close matches within the same enabled profile are required; samples from different profiles do not count together. This is not speaker authentication.
+
+Choose **Detector** under **Wake detection**:
+- **Standard · Vosk** (default, including upgrades): use the Vosk wake grammar alone. Feedback is saved but does not change Standard decisions.
+- **Personal**: continuously match the microphone stream against enabled profiles locally, independently of Vosk wake recognition. Vosk still transcribes commands if enabled.
+- **Combined**: accept the first qualifying result from either detector, once per wake. This can catch misses but can also introduce more false triggers and costs more CPU. Shared false-wake examples can veto similar matches in Personal and both branches of Combined.
+
+Personal and Combined require at least two recordings in one enabled profile and **Also wake on "Alexa" alone**. Requiring “Hey” switches back to Standard because the saved examples contain “Alexa” only. Removing the last eligible profile also restores Standard. Re-select your preferred detector after restoring eligibility.
+
+**Across the room?** Open Portal Listener, check the last wake time below the listening button, and tap **Mark last wake as false**. This saves the same negative example as holding the mic, without cancelling a request. The app keeps only the fingerprint and time of the latest accepted wake in memory until another wake replaces it, training is cleared, or the app process ends. Benchmarks and rejected candidates do not replace it. A wake can only be marked once; **Undo last false wake** makes it available again if it is still the latest.
+
+**Tap the visible mic** to cancel a pending request without learning. **Hold it** to cancel and save the detected wake sound as a negative example. These gestures use the main-screen accessibility badge; a request already sent to Falcon cannot be recalled, especially with transcription off. If wake timing is missing or too short, the app cannot save feedback. Check the confirmation message.
+
+Only acoustic features of explicit examples are saved in private app preferences, not PCM recordings or transcripts. Treat voice fingerprints as personal data. Up to eight named profiles with 20 examples each and 20 shared false wakes survive restarts. Use **Undo last voice example**, **Undo last false wake**, or **Clear training data** to manage them. Clearing resets the detector to Standard.
+
+## Compare wake detectors
+
+Open **Listener diagnostics → Test wake detection** while listening. Choose all enabled profiles or a single eligible profile when prompted. This does not change the live detector or enroll new samples. With no eligible profiles or “Hey” required, only Standard is scored. The existing microphone is used; Falcon handoff is suspended until the test closes.
+
+1. Tap **Test wake** and say the displayed phrase once. Tap **Test no wake** for conversation or room noise without that phrase. Each trial lasts three seconds. Repeat at least ten times per type and condition; try different distances and TV noise.
+2. Standard, Personal and Combined use the same audio. Compare misses, false triggers, mean time to hit from trial start (including reaction time, in 100 ms steps), and recording-thread CPU time per trial. Standard timing includes checking feedback for the Combined comparison; Combined CPU sums both branches. VAD estimates speech activity, not recognition accuracy. Short trials do not measure false wakes per hour.
+3. Note results before closing. **End test** discards scores and resumes your selected detector. Profiles and feedback are unchanged.
+
+For a live log over USB, run:
+
+    adb logcat -v time -s PortalListener:I
+
+Filter for **Benchmark** to see trial labels, hit times, activity duration, threshold, noise floor and cumulative scores. For command timing, close the benchmark and repeat normal commands with **Voice activity after wake** on and off. Compare **Capture settings**, **Command speech detected**, **Command capture ended** (including **vadHoldMs**, additional audio time held solely by activity detection), and **Sent typed request**. A successful handoff does not verify transcription accuracy. The app does not log command text, recordings or the template.
+
+For synthetic checks from the listener directory with a JDK on PATH:
+
+    javac -encoding UTF-8 -d "$env:TEMP" SpeechLab.java WakeProfile.java VoiceBank.java PersonalDetector.java tests/SpeechLabTest.java tests/WakeProfileTest.java
+    java -cp "$env:TEMP" local.portal.listener.WakeProfileTest
+    java -cp "$env:TEMP" local.portal.listener.SpeechLabTest
 
 ## Microphone and display
 
 The firmware requires a visible activity for microphone access. Listener uses a small simulated display (`160x120/120`) that stays black while listening and shows **Paused** when paused.
 
-With transcription on, the solid mint microphone badge stays visible from wake detection through the pause and command capture. It disappears when capture finishes, times out, or is interrupted. With transcription off, the badge confirms the wake for 1.5 seconds; Falcon handles listening. With the accessibility service connected, it chooses one of six positions at the upper right of the main screen without repeating the last position or intercepting taps. Otherwise it appears on the translucent simulated display, where its position shifts once a minute.
+With transcription on, the solid badge appears only after wake detection: mint while waiting, blue for speech activity, amber while checking for continuation. With voice activity off, blue follows recognition instead. It disappears when capture finishes, times out, or is interrupted. With transcription off, the badge confirms the wake for 1.5 seconds; Falcon handles listening. With the accessibility service connected, it chooses one of six positions at the upper right of the main screen without repeating the last position. Only the visible badge accepts feedback taps. Otherwise it appears on the translucent simulated display, where its position shifts once a minute.
 
 Listener waits when the microphone is muted, another recorder is active before capture, or Android reports a call. It retries failed or silent inputs and resets the recognizer between sessions. It does not reboot the device, override mute, or force-stop other apps.
 
@@ -66,7 +119,7 @@ If the display setting is missing (`null`), restore it with `adb shell settings 
     adb shell pm disable-user --user 0 com.millennium
     adb shell pm enable local.portal.listener
 
-Open Portal Listener in Immortal. If the button says **Pause listening**, it is already enabled. Otherwise select **Start listening** and allow microphone access. The small display stays black while listening. Say “Hey Alexa” and look for the mint microphone badge to confirm wake detection. Unplug USB once setup is complete.
+Open Portal Listener in Immortal. If the button says **Pause listening**, it is already enabled. Otherwise select **Start listening** and allow microphone access. The small display stays black while listening. Say “Hey Alexa” and look for the microphone badge to confirm wake detection. Unplug USB once setup is complete.
 
 ## Restore the prior setup
 

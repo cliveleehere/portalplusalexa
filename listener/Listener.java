@@ -136,29 +136,790 @@ public final class Listener extends Service {
         void release() { pool.release(); }
     }
 
+    static final String PROFILE = "wake_features_v1", MODE = "wake_detector_v2";
+    static final int STANDARD = 0, PERSONAL = 1, COMBINED = 2;
+    static final String[] DETECTORS = {"Standard · Vosk", "Personal", "Combined"};
+    static volatile VoiceBank bank;
+
+    static int detector(SharedPreferences prefs) {
+        int mode = prefs.getInt(MODE, STANDARD);
+        return mode >= PERSONAL && mode <= COMBINED && bank.ready()
+                && prefs.getBoolean(ALLOW_SHORT_WAKE, true) ? mode : STANDARD;
+    }
+    static volatile WakeEvent currentWake;
+    // Main-thread only. Keep just one fingerprint, never the service or the command.
+    static LastWake lastWake;
+    static Controls visibleControls;
+    static final class LastWake {
+        final long time = System.currentTimeMillis();
+        final float[][] features;
+        LastWake(float[][] features) { this.features = features; }
+
+        String unavailable(WakeProfile p) {
+            if (features == null) return "Wake audio too short, quiet or outside the buffer to train";
+            // add/undo retain the same feature arrays for the lifetime of this process.
+            if (p.negative.contains(features)) return "Marked as false";
+            if (p.negative.size() >= WakeProfile.LIMIT) return "Feedback full · undo an example first";
+            return null;
+        }
+    }
+
+    static class WakeEvent {
+        final LastWake sample;
+        final Listener service;
+        volatile boolean cancelled, handedOff;
+        WakeEvent(Listener service, float[][] features) {
+            this.service = service;
+            sample = new LastWake(features);
+        }
+    }
+
+    static synchronized VoiceBank loadProfile(Context context) {
+        if (bank == null) {
+            try {
+                bank = VoiceBank.decode(context.getSharedPreferences("state", 0).getString(PROFILE, ""));
+            } catch (IllegalArgumentException e) {
+                Log.w(TAG, "Invalid training data; using standard wake detection");
+                bank = new VoiceBank();
+            }
+        }
+        return bank;
+    }
+
+    static synchronized void saveProfile(Context context, VoiceBank updated) {
+        SharedPreferences.Editor editor = context.getSharedPreferences("state", 0).edit();
+        editor.putString(PROFILE, updated.encode());
+        if (!updated.ready()) editor.putInt(MODE, STANDARD);
+        editor.apply();
+        bank = updated;
+        if (visibleControls != null) visibleControls.refreshDetector();
+        if (visibleControls != null) visibleControls.refreshLastWake();
+    }
+
+    private static String reportFalseWake(Context context, LastWake sample) {
+        if (sample == null || sample != lastWake) return "Last wake changed · check the time and try again";
+        WakeProfile previous = loadProfile(context).feedback;
+        String problem = sample.unavailable(previous);
+        if (problem != null) return problem;
+        saveProfile(context, bank.feedback(previous.add(sample.features, true)));
+        return "False wake saved · undo in Train wake word";
+    }
+
+    static void bindFeedback(View view) {
+        view.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
+        view.setContentDescription("Cancel wake. Hold to report a false wake.");
+        view.setOnTouchListener(new View.OnTouchListener() {
+            @Override public boolean onTouch(View v, MotionEvent event) {
+                if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                    float x = event.getX() - v.getWidth()/2f;
+                    float y = event.getY() - v.getHeight()/2f;
+                    if (x*x + y*y > v.getWidth()*v.getWidth()/4f) return true;
+                    WakeEvent pressed = currentWake;
+                    if (pressed == null) return false;
+                    pressed.cancelled = true;
+                    // Keep this view attached through the long-press gesture.
+                    badgeUntil = SystemClock.uptimeMillis() + ViewConfiguration.getLongPressTimeout() + 500;
+                    if (!pressed.handedOff && pressed.service.waiting) pressed.service.finishTurn();
+                    if (indicator != null) indicator.updateBadge();
+                }
+                return false;
+            }
+        });
+        view.setOnClickListener(v -> feedback(v, false));
+        view.setOnLongClickListener(v -> { feedback(v, true); return true; });
+    }
+
+    private static void feedback(View view, boolean learn) {
+        WakeEvent wake = currentWake;
+        if (wake == null) return;
+        wake.cancelled = true;
+        if (!wake.handedOff && wake.service.waiting) wake.service.finishTurn();
+        Context context = view.getContext();
+        String message = wake.handedOff ? "Already handed off to Falcon" : "Wake cancelled";
+        if (learn) message = reportFalseWake(context, wake.sample);
+        badgeUntil = 0;
+        capturingCommand = false;
+        if (indicator != null) indicator.updateBadge();
+        Toast.makeText(context, message, Toast.LENGTH_SHORT).show();
+    }
+
+    static final String GUARD = "ignore_reply_audio";
+    volatile long responseGuardUntil;
+    static final String VAD = "voice_activity", NS = "noise_suppress", AEC = "echo_cancel";
+    static final int MINT = 0xff35ffcf, BLUE = 0xff64c5ff, AMBER = 0xffffc256;
+    static int badgeColor = MINT;
+    private int lastColor = MINT;
+    private final SpeechLab.Voice voice = new SpeechLab.Voice();
+    static volatile int noiseFloor = -60;
+    static volatile String effectsStatus = "No active recorder";
+    static volatile Benchmark benchmark;
+
+    private void color(int value) {
+        if (value == lastColor) return;
+        lastColor = value;
+        main.post(() -> {
+            if (!running || !capturingCommand) return;
+            badgeColor = value;
+            if (indicator != null) indicator.badge.invalidate();
+            if (textInput != null && textInput.mic != null) textInput.mic.invalidate();
+        });
+    }
+
+    static class Effects {
+        android.media.audiofx.AudioEffect ns, aec;
+        int flags = -1;
+        private android.media.audiofx.AudioEffect enable(int session, boolean echo) {
+            android.media.audiofx.AudioEffect effect = null;
+            try {
+                effect = echo ? android.media.audiofx.AcousticEchoCanceler.create(session)
+                        : android.media.audiofx.NoiseSuppressor.create(session);
+                if (effect != null && effect.setEnabled(true) == 0 && effect.getEnabled()) return effect;
+            } catch (RuntimeException e) {
+                Log.w(TAG, "Audio processing unavailable: " + e.getClass().getSimpleName());
+            }
+            if (effect != null) effect.release();
+            return null;
+        }
+        void update(SharedPreferences prefs, int session) {
+            int mode = (prefs.getBoolean(NS, false) ? 1 : 0) | (prefs.getBoolean(AEC, false) ? 2 : 0);
+            if (mode == flags) return;
+            release();
+            flags = mode;
+            if ((mode & 1) != 0) ns = enable(session, false);
+            if ((mode & 2) != 0) aec = enable(session, true);
+            effectsStatus = "Noise suppression: " + state(1, ns) + " · Echo: " + state(2, aec);
+            Log.i(TAG, effectsStatus);
+        }
+        String state(int mask, android.media.audiofx.AudioEffect effect) {
+            return (flags & mask) == 0 ? "default" : effect != null ? "enabled" : "unavailable";
+        }
+        void release() {
+            if (ns != null) ns.release();
+            if (aec != null) aec.release();
+            ns = aec = null;
+            effectsStatus = "No active recorder";
+        }
+    }
+
+    // The UI requests trials; the existing recording thread owns all DSP and counters.
+    static class Benchmark {
+        static final int TRAIN = 1, WAKE = 2, CONTROL = 3;
+        final SpeechLab.Score vosk = new SpeechLab.Score(), personal = new SpeechLab.Score();
+        volatile int request;
+        volatile boolean ready;
+        int selected = -1;
+        PersonalDetector matcher;
+        boolean enrolling;
+        final SpeechLab.Score combined = new SpeechLab.Score();
+        final short[] trialAudio = new short[48000];
+        int trialSize, combinedHit;
+        volatile String message = "Waiting for listener…";
+        volatile String summary = "";
+        SpeechLab.Keyword keyword;
+        int frames, voskHit, personalHit, voiced;
+        long voskCpu, personalCpu;
+        double floor;
+
+        void abort() {
+            keyword = null;
+            Arrays.fill(trialAudio, (short)0);
+            ready = false;
+            message = "Recorder interrupted. Retry when listening resumes.";
+            request = 0;
+        }
+
+        void frame(Listener owner, long decoder, short[] pcm, int count, SharedPreferences prefs)
+                throws JSONException {
+            int mode = request;
+            if (mode == -1) return; // waiting for the main thread to store the example
+            if (mode == 0) {
+                if (!ready) {
+                    message = "Ready · tap a button to start";
+                    ready = true;
+                }
+                return;
+            }
+            if (keyword == null) {
+                reset(decoder);
+                owner.voice.clearSpeech();
+                keyword = new SpeechLab.Keyword();
+                frames = voiced = trialSize = 0;
+                combinedHit = -1;
+                matcher = mode == TRAIN || !bank.ready() || !prefs.getBoolean(ALLOW_SHORT_WAKE, true)
+                        ? null : new PersonalDetector(bank, selected);
+                voskHit = personalHit = -1;
+                personalCpu = voskCpu = 0;
+                floor = noiseFloor;
+            }
+            frames++;
+            message = (enrolling ? "Say Alexa once" : mode == CONTROL ? "No wake word" : "Say the wake phrase once")
+                    + " · " + (31 - frames) / 10.0 + " s";
+            long before = Debug.threadCpuTimeNanos();
+            if (mode == TRAIN) keyword.add(pcm, count, floor);
+            else if (matcher != null && matcher.feed(pcm, count, floor) != null && personalHit < 0)
+                personalHit = frames * 100;
+            personalCpu += Debug.threadCpuTimeNanos() - before;
+            if (owner.voice.process(pcm, count, false)) voiced++;
+            if (mode != TRAIN) {
+                before = Debug.threadCpuTimeNanos();
+                System.arraycopy(pcm, 0, trialAudio, trialSize, count);
+                trialSize += count;
+                owner.wakeSamples += count;
+                String json = feed(decoder, pcm, count, true);
+                if (json != null && owner.wakeTail(json, prefs.getBoolean(ALLOW_SHORT_WAKE, true),
+                        trialSize, sensitivity(prefs).percent, true, trialAudio, COMBINED) >= 0) {
+                    if (voskHit < 0) voskHit = frames * 100;
+                    if (owner.combinedVoskHit && combinedHit < 0) combinedHit = frames * 100;
+                }
+                if (personalHit >= 0 && combinedHit < 0) combinedHit = personalHit;
+                voskCpu += Debug.threadCpuTimeNanos() - before;
+            }
+            if (frames < 30) return;
+            if (mode == TRAIN) {
+                request = -1;
+                final float[][] sample = keyword.template();
+                keyword = null;
+                owner.main.post(() -> {
+                    if (benchmark != this || request != -1) return;
+                    if (sample == null) message = "Try again · say Alexa clearly once in a quieter room";
+                    else {
+                        WakeProfile data = bank.people.get(selected).examples;
+                        saveProfile(owner, bank.examples(selected, data.add(sample, false)));
+                        message = "Saved · try another distance";
+                    }
+                    request = 0;
+                });
+                return;
+            } else {
+                vosk.add(mode == WAKE, voskHit, voskCpu);
+                personal.add(mode == WAKE, personalHit, personalCpu);
+                combined.add(mode == WAKE, combinedHit, voskCpu + personalCpu);
+                message = (mode == WAKE ? "Wake" : "Control") + " · Vosk " + hit(voskHit)
+                        + (matcher == null ? "" : " · Personal " + hit(personalHit)) + " · VAD " + voiced * 100 + " ms";
+                summary = vosk.report("Standard") + (matcher == null ? "\nPersonal and Combined unavailable"
+                        : "\n" + personal.report("Personal") + "\n" + combined.report("Combined"));
+                Arrays.fill(trialAudio, (short)0);
+                Log.i(TAG, "Benchmark " + message + " threshold=" + sensitivity(prefs).percent
+                        + " floor=" + (int)floor + " dBFS " + effectsStatus + " " + summary.replace('\n', ' '));
+            }
+            keyword = null;
+            request = 0;
+        }
+        String hit(int ms) { return ms < 0 ? "no trigger" : ms + " ms"; }
+    }
+
+
+    enum Sensitivity {
+        CONSERVATIVE("Conservative", 85), NORMAL("Normal", 75),
+        SENSITIVE("Sensitive", 65), VERY_SENSITIVE("Very sensitive", 55);
+
+        final String label;
+        final int percent;
+        Sensitivity(String name, int percent) {
+            this.percent = percent;
+            label = name + " (" + percent + "%)";
+        }
+        static Sensitivity fromPercent(int percent) {
+            switch (percent) {
+                case 85: return CONSERVATIVE;
+                case 65: return SENSITIVE;
+                case 55: return VERY_SENSITIVE;
+                default: return NORMAL;
+            }
+        }
+    }
+    static final String WAKE_THRESHOLD = "wake_threshold_percent";
+    static Sensitivity sensitivity(SharedPreferences prefs) {
+        return Sensitivity.fromPercent(prefs.getInt(WAKE_THRESHOLD, Sensitivity.NORMAL.percent));
+    }
+
+    // Session-only measurements. Never retain samples or recognized text here.
+    static class Diagnostics {
+        static volatile boolean meterOpen;
+        static volatile int level;
+        static volatile long lastLevelMs;
+        static volatile String accepted = "—", rejected = "—", ended = "—";
+        static volatile int acceptedCount, rejectedCount;
+        static volatile long speechDelay = -1;
+        static volatile int heldMs;
+        static volatile String phase;
+
+        static void measure(short[] samples, int count) {
+            if (!meterOpen || count <= 0) return;
+            long sum = 0;
+            for (int i = 0; i < count; i++) sum += samples[i] * samples[i];
+            level = (int) Math.round(10 * Math.log10(Math.max(1.0, (double) sum / count) / 1073741824.0));
+            lastLevelMs = SystemClock.elapsedRealtime();
+        }
+        static String score(double confidence) {
+            return String.format(Locale.US, "%.1f%%", confidence * 100);
+        }
+    }
+
     public static class Controls extends Activity {
+        private AlertDialog labDialog;
+
+        private Switch setting(SharedPreferences prefs, String key, String title, boolean fallback) {
+            Switch option = new Switch(this);
+            option.setText(title);
+            option.setTextColor(0xffe3faf6);
+            option.setTextSize(18);
+            option.setMinHeight(Math.round(48 * getResources().getDisplayMetrics().density));
+            option.setChecked(prefs.getBoolean(key, fallback));
+            option.setOnCheckedChangeListener((v, checked) ->
+                    prefs.edit().putBoolean(key, checked).apply());
+            return option;
+        }
+
+        private void showAudioSettings(SharedPreferences prefs) {
+            LinearLayout box = new LinearLayout(this);
+            box.setOrientation(LinearLayout.VERTICAL);
+            int pad = Math.round(24 * getResources().getDisplayMetrics().density);
+            box.setPadding(pad, pad/2, pad, pad);
+            Switch vad = setting(prefs, VAD, "Voice activity after wake", true);
+            vad.setEnabled(prefs.getBoolean(TRANSCRIBE_COMMAND, true));
+            box.addView(vad);
+            box.addView(setting(prefs, NS, "Request noise suppression", false));
+            box.addView(setting(prefs, AEC, "Request echo cancellation", false));
+            box.addView(setting(prefs, GUARD, "Ignore speech playback during replies", false));
+            box.addView(label(this, "Voice activity helps keep a command open through pauses. "
+                    + "Audio effects depend on the device. Check Listener diagnostics for status.", 17));
+            ScrollView scroll = new ScrollView(this);
+            scroll.addView(box);
+            AlertDialog dialog = new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+                    .setTitle("Speech and noise").setView(scroll).setPositiveButton("Done", null).show();
+            dialog.getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(0xff101923));
+        }
+
+        // Portal firmware can supply a white window behind the dark theme's white list text.
+        private AlertDialog.Builder profileDialog() {
+            return new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert) {
+                @Override public AlertDialog show() {
+                    AlertDialog dialog = super.show();
+                    dialog.getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(0xff101923));
+                    return dialog;
+                }
+            };
+        }
+
+        private Button detectorButton, sensitivityButton;
+        private int selectedPerson;
+
+        private boolean detectorAvailable(SharedPreferences prefs) {
+            return bank.ready() && prefs.getBoolean(ALLOW_SHORT_WAKE, true);
+        }
+
+        void refreshDetector() {
+            SharedPreferences prefs = getSharedPreferences("state", 0);
+            int mode = detector(prefs);
+            detectorButton.setText("Detector: " + DETECTORS[mode]);
+            sensitivityButton.setEnabled(mode != PERSONAL);
+        }
+
+        private void chooseDetector(SharedPreferences prefs) {
+            String[] options = {"Standard · Vosk only", "Personal · saved voices only",
+                    "Combined · Vosk or saved voices"};
+            profileDialog().setTitle("Wake detector")
+                    .setSingleChoiceItems(options, detector(prefs), (d, index) -> {
+                        d.dismiss();
+                        if (index != STANDARD && !detectorAvailable(prefs)) {
+                            Toast.makeText(this, !prefs.getBoolean(ALLOW_SHORT_WAKE, true)
+                                    ? "Enable Alexa alone first. Only Vosk verifies Hey."
+                                    : "Record at least two examples for one enabled profile first.",
+                                    Toast.LENGTH_LONG).show();
+                            return;
+                        }
+                        prefs.edit().putInt(MODE, index).apply();
+                        refreshDetector();
+                    }).setNegativeButton("Cancel", null).show();
+        }
+
+        private void editName(boolean adding) {
+            EditText input = new EditText(this);
+            input.setSingleLine();
+            input.setTextColor(0xffe3faf6);
+            input.setHintTextColor(0xffa8c5d5);
+            input.setHint("Profile name");
+            if (!adding) input.setText(bank.people.get(selectedPerson).name);
+            AlertDialog dialog = profileDialog().setTitle(adding ? "Add profile" : "Rename profile")
+                    .setView(input).setPositiveButton("Save", null).setNegativeButton("Cancel", null).show();
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+                int index = adding ? bank.people.size() : selectedPerson;
+                VoiceBank.Person current = bank.people.get(selectedPerson);
+                try {
+                    VoiceBank updated = bank.update(index, input.getText().toString(),
+                            adding || current.enabled, adding ? new WakeProfile() : current.examples);
+                    selectedPerson = index;
+                    saveProfile(this, updated);
+                    dialog.dismiss();
+                } catch (IllegalArgumentException error) {
+                    input.setError(error.getMessage());
+                }
+            });
+        }
+
+        private void showTraining(SharedPreferences prefs) {
+            Benchmark session = new Benchmark();
+            session.enrolling = true;
+            LinearLayout box = new LinearLayout(this);
+            box.setOrientation(LinearLayout.VERTICAL);
+            box.setPadding(dp(22), dp(12), dp(22), dp(12));
+            Button select = new Button(this), add = new Button(this), rename = new Button(this);
+            Button toggleVoice = new Button(this), delete = new Button(this);
+            select.setOnClickListener(v -> {
+                String[] names = new String[bank.people.size()];
+                for (int i = 0; i < names.length; i++) {
+                    VoiceBank.Person p = bank.people.get(i);
+                    names[i] = p.name + " · " + p.examples.positive.size() + (p.enabled ? "" : " · disabled");
+                }
+                profileDialog().setTitle("Choose profile to edit")
+                        .setItems(names, (d,i) -> {
+                            selectedPerson = i;
+                            session.message = "Ready to record";
+                        }).show();
+            });
+            box.addView(select);
+            LinearLayout actions = new LinearLayout(this);
+            add.setText("Add profile");
+            rename.setText("Rename");
+            delete.setText("Delete profile");
+            add.setOnClickListener(v -> editName(true));
+            rename.setOnClickListener(v -> editName(false));
+            toggleVoice.setOnClickListener(v -> {
+                VoiceBank.Person p = bank.people.get(selectedPerson);
+                saveProfile(this, bank.update(selectedPerson, p.name, !p.enabled, p.examples));
+            });
+            delete.setOnClickListener(v -> profileDialog()
+                    .setMessage("Delete " + bank.people.get(selectedPerson).name + " and its voice examples?")
+                    .setNegativeButton("Cancel", null).setPositiveButton("Delete", (d,i) -> {
+                        VoiceBank updated = bank.remove(selectedPerson);
+                        selectedPerson = 0;
+                        saveProfile(this, updated);
+                        session.message = "Profile deleted";
+                    }).show());
+            Button[] tools = {add, rename, toggleVoice, delete};
+            for (Button tool : tools)
+                actions.addView(tool, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+            box.addView(actions);
+            TextView counts = label(this, "", 20);
+            box.addView(counts);
+            box.addView(label(this, "Record just “Alexa” once per example. Try 5–10 at different distances."
+                    + " Two matches from the same enabled profile are required. Only acoustic features are saved."
+                    + " Falcon is suspended here.", 16));
+            TextView prompt = label(this, "", 18);
+            box.addView(prompt);
+            Button record = new Button(this);
+            record.setText("Record Alexa · 3 seconds");
+            box.addView(record);
+            record.setOnClickListener(v -> {
+                if (session.request != 0 || !session.ready) return;
+                session.selected = selectedPerson;
+                session.message = "Starting…";
+                session.request = Benchmark.TRAIN;
+            });
+            TextView report = label(this, "", 16);
+            box.addView(report);
+            Button undoVoice = new Button(this), undoFeedback = new Button(this), reset = new Button(this);
+            undoVoice.setText("Undo last voice example");
+            undoFeedback.setText("Undo last false wake · shared");
+            reset.setText("Clear training data");
+            undoVoice.setOnClickListener(v -> saveProfile(this, bank.examples(selectedPerson,
+                    bank.people.get(selectedPerson).examples.undo(false))));
+            undoFeedback.setOnClickListener(v -> saveProfile(this, bank.feedback(bank.feedback.undo(true))));
+            reset.setOnClickListener(v -> profileDialog()
+                    .setMessage("Delete all profiles, voice examples and false-wake feedback?")
+                    .setNegativeButton("Cancel", null)
+                    .setPositiveButton("Delete", (d, which) -> {
+                        lastWake = null;
+                        selectedPerson = 0;
+                        saveProfile(this, new VoiceBank());
+                        session.message = "Training cleared";
+                    }).show());
+            box.addView(undoVoice);
+            box.addView(undoFeedback);
+            box.addView(reset);
+            ScrollView scroll = new ScrollView(this);
+            scroll.addView(box);
+            labDialog = new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+                    .setTitle("Train wake word").setView(scroll).setPositiveButton("Done", null).create();
+            Runnable refresh = new Runnable() {
+                public void run() {
+                    VoiceBank.Person p = bank.people.get(selectedPerson);
+                    int n = p.examples.positive.size();
+                    boolean busy = session.request != 0;
+                    boolean available = enabled(Controls.this) && session.ready && "Listening".equals(status);
+                    select.setText("Profile: " + p.name + " · tap to switch");
+                    toggleVoice.setText(p.enabled ? "Disable" : "Enable");
+                    select.setEnabled(!busy);
+                    for (Button tool : tools) tool.setEnabled(!busy);
+                    add.setEnabled(!busy && bank.people.size() < VoiceBank.LIMIT);
+                    counts.setText("Voice examples: " + n + " / " + WakeProfile.LIMIT
+                            + "    ·    Shared false wakes: " + bank.feedback.negative.size() + " / " + WakeProfile.LIMIT);
+                    prompt.setText(!enabled(Controls.this) ? "Start listening to record examples"
+                            : !available ? "Waiting for microphone…" : session.message);
+                    record.setEnabled(!busy && available && n < WakeProfile.LIMIT);
+                    undoVoice.setEnabled(!busy && n > 0);
+                    undoFeedback.setEnabled(!busy && !bank.feedback.negative.isEmpty());
+                    reset.setEnabled(!busy);
+                    report.setText((!p.enabled ? "Profile disabled" : n < 2 ? "Need " + (2-n) + " more to match"
+                            : "Profile ready") + " · Current detector: " + DETECTORS[detector(prefs)]
+                            + "\nSelect your detector under Wake detection. Profiles do not verify identity.");
+                    box.postDelayed(this, 200);
+                }
+            };
+            labDialog.setOnDismissListener(d -> {
+                if (benchmark == session) benchmark = null;
+                box.removeCallbacks(refresh);
+                labDialog = null;
+            });
+            benchmark = session;
+            labDialog.show();
+            labDialog.getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(0xff101923));
+            refresh.run();
+        }
+
+
+        private void showBenchmark(SharedPreferences prefs) {
+            if (!enabled(this) || capturingCommand || Diagnostics.phase != null || !"Listening".equals(status)) {
+                Toast.makeText(this, "Start listening and wait for the current request to finish.", Toast.LENGTH_LONG).show();
+                return;
+            }
+            if (detectorAvailable(prefs) && bank.people.size() > 1) {
+                List<String> names = new ArrayList<>();
+                List<Integer> indexes = new ArrayList<>();
+                names.add("All enabled profiles");
+                indexes.add(-1);
+                for (int i = 0; i < bank.people.size(); i++) {
+                    VoiceBank.Person p = bank.people.get(i);
+                    if (p.ready()) { names.add(p.name); indexes.add(i); }
+                }
+                profileDialog().setTitle("Test against saved profiles")
+                        .setItems(names.toArray(new String[0]), (d,i) ->
+                                runBenchmark(prefs, indexes.get(i), names.get(i))).show();
+            } else runBenchmark(prefs, -1, "All enabled profiles");
+        }
+
+        private void runBenchmark(SharedPreferences prefs, int index, String name) {
+            Benchmark session = new Benchmark();
+            session.selected = index;
+            LinearLayout box = new LinearLayout(this);
+            box.setOrientation(LinearLayout.VERTICAL);
+            int pad = Math.round(24 * getResources().getDisplayMetrics().density);
+            box.setPadding(pad, pad/2, pad, pad/2);
+            String phrase = prefs.getBoolean(ALLOW_SHORT_WAKE, true) ? "Alexa" : "Hey Alexa";
+            box.addView(label(this, (detectorAvailable(prefs) ? name :
+                    (!prefs.getBoolean(ALLOW_SHORT_WAKE, true) ? "Standard only · enable Alexa alone to test profiles"
+                            : "Standard only · record two examples for one enabled profile"))
+                    + "\nTest wake: say “" + phrase + "” once. Test no wake: talk without the phrase or play room noise."
+                    + " Each test lasts 3 seconds. Falcon stays off.", 17));
+            TextView prompt = label(this, "", 20);
+            box.addView(prompt);
+            Button[] buttons = new Button[2];
+            String[] titles = {"Test wake", "Test no wake"};
+            for (int i = 0; i < buttons.length; i++) {
+                final int mode = i == 0 ? Benchmark.WAKE : Benchmark.CONTROL;
+                Button b = buttons[i] = new Button(this);
+                b.setText(titles[i]);
+                b.setOnClickListener(v -> {
+                    if (session.request == 0) {
+                        session.message = "Starting…";
+                        session.request = mode;
+                    }
+                });
+                box.addView(b);
+            }
+            TextView results = label(this, "", 17);
+            box.addView(results);
+            box.addView(label(this, "Times include your reaction. Combined CPU is the sum of both detectors."
+                    + " Closing clears scores, not your profiles.", 15));
+            ScrollView scroll = new ScrollView(this);
+            scroll.addView(box);
+            labDialog = new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+                    .setTitle("Test wake detection · " + sensitivity(prefs).label)
+                    .setView(scroll).setPositiveButton("End test", null).create();
+            Runnable refresh = new Runnable() {
+                public void run() {
+                    boolean ready = session.ready && session.request == 0 && "Listening".equals(status);
+                    for (Button button : buttons) button.setEnabled(ready);
+                    prompt.setText("Listening".equals(status) ? session.message : status);
+                    results.setText(session.summary);
+                    box.postDelayed(this, 100);
+                }
+            };
+            labDialog.setOnDismissListener(d -> {
+                if (benchmark == session) benchmark = null;
+                box.removeCallbacks(refresh);
+                labDialog = null;
+            });
+            benchmark = session;
+            labDialog.show();
+            labDialog.getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(0xff101923));
+            refresh.run();
+        }
+
+
+        private AlertDialog diagnosticsDialog;
+
+        private void chooseSensitivity(Button button, SharedPreferences prefs) {
+            Sensitivity[] options = Sensitivity.values();
+            String[] labels = new String[options.length];
+            for (int i = 0; i < options.length; i++) labels[i] = options[i].label;
+            AlertDialog dialog = new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+                    .setTitle("Wake sensitivity · Lower thresholds may cause false wakes")
+                    .setSingleChoiceItems(labels, sensitivity(prefs).ordinal(), (d, index) -> {
+                        Sensitivity selected = options[index];
+                        prefs.edit().putInt(WAKE_THRESHOLD, selected.percent).apply();
+                        button.setText("Wake sensitivity: " + selected.label);
+                        d.dismiss();
+                    }).setNegativeButton("Cancel", null).show();
+            dialog.getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(0xff101923));
+        }
+
+        private void showDiagnostics(SharedPreferences prefs) {
+            LinearLayout panel = new LinearLayout(this);
+            panel.setOrientation(LinearLayout.VERTICAL);
+            int pad = Math.round(24 * getResources().getDisplayMetrics().density);
+            panel.setPadding(pad, pad / 2, pad, pad / 2);
+            TextView state = label(this, "", 20);
+            TextView details = label(this, "", 18);
+            state.setGravity(Gravity.START);
+            details.setGravity(Gravity.START);
+            details.setLineSpacing(6, 1f);
+            ProgressBar meter = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+            meter.setMax(90);
+            meter.setProgressTintList(android.content.res.ColorStateList.valueOf(0xff35ffcf));
+            panel.addView(state);
+            panel.addView(meter, ViewGroup.LayoutParams.MATCH_PARENT, pad);
+            panel.addView(details);
+            ScrollView scroll = new ScrollView(this);
+            scroll.addView(panel);
+            diagnosticsDialog = new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+                    .setTitle("Listener diagnostics").setView(scroll)
+                    .setNeutralButton("Test wake detection", (dialog, which) -> showBenchmark(prefs))
+                    .setPositiveButton("Close", null).create();
+            Runnable refresh = new Runnable() {
+                public void run() {
+                    boolean active = enabled(Controls.this);
+                    boolean fresh = active && Diagnostics.lastLevelMs != 0
+                            && SystemClock.elapsedRealtime() - Diagnostics.lastLevelMs < 600;
+                    String phase = Diagnostics.phase;
+                    String current = !active ? "Paused" : phase == null ? status : phase;
+                    int db = Diagnostics.level;
+                    state.setText(current + "    ·    Mic: " + (fresh ? db + " dBFS" : "—"));
+                    meter.setProgress(fresh ? db + 90 : 0);
+                    long delay = Diagnostics.speechDelay;
+                    details.setText("Threshold: " + sensitivity(prefs).label
+                            + "\nNoise floor: " + (fresh ? noiseFloor + " dBFS" : "—")
+                            + "\n" + effectsStatus
+                            + "\nAccepted (" + Diagnostics.acceptedCount + "): " + Diagnostics.accepted
+                            + "\nRejected (" + Diagnostics.rejectedCount + "): " + Diagnostics.rejected
+                            + "\nWake to first command words: " + (delay < 0 ? "—" : delay + " ms")
+                            + "\nExtra wait for voice: " + Diagnostics.heldMs + " ms"
+                            + "\nDetector: " + DETECTORS[detector(prefs)]
+                            + "\nLast capture: " + Diagnostics.ended
+                            + "\n\nThis session only. No audio or text saved."
+                            + "\nUnrecognized wakes cannot be counted.");
+                    panel.postDelayed(this, 200);
+                }
+            };
+            diagnosticsDialog.setOnDismissListener(d -> {
+                Diagnostics.meterOpen = false;
+                panel.removeCallbacks(refresh);
+                diagnosticsDialog = null;
+            });
+            diagnosticsDialog.show();
+            diagnosticsDialog.getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(0xff101923));
+            Diagnostics.meterOpen = true;
+            refresh.run();
+        }
+
+        @Override protected void onStop() {
+            if (visibleControls == this) visibleControls = null;
+            if (diagnosticsDialog != null) diagnosticsDialog.dismiss();
+            if (labDialog != null) labDialog.dismiss();
+            super.onStop();
+        }
         private WakeSound preview;
         @Override protected void onDestroy() {
             preview.release();
             super.onDestroy();
         }
-        Button toggle;
+        Button toggle, report;
+        TextView lastWakeLabel;
+
+        void refreshLastWake() {
+            LastWake sample = lastWake;
+            String reason = sample == null ? "Waiting for the first wake since app start or training reset" : sample.unavailable(loadProfile(this).feedback);
+            String time = sample == null ? "" : "Last wake: " +
+                    android.text.format.DateFormat.format("MMM d, HH:mm:ss", sample.time);
+            lastWakeLabel.setText(reason == null ? time : time.isEmpty() ? reason : time + " · " + reason);
+            report.setEnabled(reason == null);
+            report.setOnClickListener(v -> {
+                String message = reportFalseWake(this, sample);
+                Toast.makeText(this, message, Toast.LENGTH_SHORT).show();
+            });
+        }
+
+        private int dp(int value) {
+            return Math.round(value * getResources().getDisplayMetrics().density);
+        }
+
+        private LinearLayout column(LinearLayout parent, boolean wide) {
+            LinearLayout column = new LinearLayout(this);
+            column.setOrientation(LinearLayout.VERTICAL);
+            column.setPadding(dp(8), 0, dp(8), 0);
+            parent.addView(column, new LinearLayout.LayoutParams(wide ? 0 : ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, wide ? 1 : 0));
+            return column;
+        }
+
+        private LinearLayout section(LinearLayout parent, String title) {
+            LinearLayout group = new LinearLayout(this);
+            group.setOrientation(LinearLayout.VERTICAL);
+            group.setPadding(dp(20), dp(16), dp(20), dp(16));
+            android.graphics.drawable.GradientDrawable panel = new android.graphics.drawable.GradientDrawable();
+            panel.setColor(0xff1b2937);
+            panel.setCornerRadius(dp(16));
+            group.setBackground(panel);
+            TextView heading = label(this, title, 22);
+            heading.setGravity(Gravity.START);
+            heading.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+            heading.setAccessibilityHeading(true);
+            heading.setPadding(dp(4), 0, 0, dp(8));
+            group.addView(heading);
+            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            params.topMargin = dp(16);
+            parent.addView(group, params);
+            return group;
+        }
 
         public void onCreate(Bundle state) {
             super.onCreate(state);
-            LinearLayout box = new LinearLayout(this);
-            box.setOrientation(LinearLayout.VERTICAL);
-            box.setGravity(Gravity.CENTER);
-            LinearLayout row = new LinearLayout(this);
-            row.setBackgroundColor(0xff101923);
+            int width = getResources().getConfiguration().screenWidthDp;
+            boolean wide = width >= 960;
             ScrollView scroll = new ScrollView(this);
-            scroll.setFillViewport(true);
-            scroll.addView(box);
-            row.addView(new Space(this), new LinearLayout.LayoutParams(0, 0, 1));
-            row.addView(scroll, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1));
-            row.addView(new Space(this), new LinearLayout.LayoutParams(0, 0, 1));
-            box.addView(label(this, "Portal Listener", 38));
-            box.addView(label(this, "\nWake detection stays on this device. Amazon handles your request.\n", 21));
+            scroll.setBackgroundColor(0xff101923);
+            LinearLayout page = new LinearLayout(this);
+            page.setOrientation(LinearLayout.VERTICAL);
+            int inset = dp(Math.max(8, (width - 1160) / 2));
+            page.setPadding(inset, dp(24), inset, dp(24));
+            scroll.addView(page);
+            page.addView(label(this, "Portal Listener", 36));
+            TextView subtitle = label(this, "Wake detection stays on this device. Amazon handles your request.", 18);
+            subtitle.setTextColor(0xffc2d3e1);
+            page.addView(subtitle);
+            LinearLayout columns = new LinearLayout(this);
+            columns.setOrientation(wide ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
+            page.addView(columns);
+            LinearLayout left = column(columns, wide);
+            LinearLayout right = column(columns, wide);
+            LinearLayout listening = section(left, "Listening & feedback");
+            LinearLayout wake = section(left, "Wake detection");
+            LinearLayout tests = section(left, "Testing & diagnostics");
+            LinearLayout commands = section(right, "Command capture");
+            LinearLayout response = section(right, "Alexa response");
+            LinearLayout display = section(right, "Display & navigation");
             toggle = new Button(this);
             toggle.setOnTouchListener((view, event) -> {
                 if (enabled(this) || event.getActionMasked() != MotionEvent.ACTION_UP
@@ -175,20 +936,45 @@ public final class Listener extends Service {
                 if (enabled(this)) setEnabled(false);
                 else startListening();
             });
-            box.addView(toggle);
+            listening.addView(toggle);
+            lastWakeLabel = label(this, "", 17);
+            listening.addView(lastWakeLabel);
+            report = new Button(this);
+            report.setText("Mark last wake as false");
+            listening.addView(report);
             SharedPreferences prefs = getSharedPreferences("state", MODE_PRIVATE);
+            loadProfile(this);
+            detectorButton = new Button(this);
+            detectorButton.setOnClickListener(v -> chooseDetector(prefs));
+            wake.addView(detectorButton);
             Switch shortWake = new Switch(this);
             shortWake.setText("Also wake on \"Alexa\" alone");
             shortWake.setChecked(prefs.getBoolean(ALLOW_SHORT_WAKE, true));
-            shortWake.setOnCheckedChangeListener((button, checked) ->
-                    prefs.edit().putBoolean(ALLOW_SHORT_WAKE, checked).apply());
-            box.addView(shortWake);
+            shortWake.setOnCheckedChangeListener((button, checked) -> {
+                SharedPreferences.Editor editor = prefs.edit().putBoolean(ALLOW_SHORT_WAKE, checked);
+                if (!checked) editor.putInt(MODE, STANDARD);
+                editor.apply();
+                refreshDetector();
+            });
+            shortWake.setMinimumHeight(dp(48));
+            wake.addView(shortWake);
+            sensitivityButton = new Button(this);
+            sensitivityButton.setText("Wake sensitivity: " + sensitivity(prefs).label);
+            sensitivityButton.setOnClickListener(v -> chooseSensitivity(sensitivityButton, prefs));
+            wake.addView(sensitivityButton);
+            Button train = new Button(this);
+            train.setText("Train wake word · profiles");
+            train.setOnClickListener(v -> showTraining(prefs));
+            wake.addView(train);
             Switch transcribe = new Switch(this);
             transcribe.setText("Transcribe full command");
             transcribe.setChecked(prefs.getBoolean(TRANSCRIBE_COMMAND, true));
-            box.addView(transcribe);
+            transcribe.setMinimumHeight(dp(48));
+            commands.addView(transcribe);
             TextView modeHint = label(this, commandModeHint(transcribe.isChecked()), 18);
-            box.addView(modeHint);
+            modeHint.setTextColor(0xffc2d3e1);
+            modeHint.setPadding(0, 0, 0, dp(12));
+            commands.addView(modeHint);
             preview = new WakeSound(this);
             SeekBar volume = new SeekBar(this);
             volume.setMax(100);
@@ -206,13 +992,13 @@ public final class Listener extends Service {
                 public void onStartTrackingTouch(SeekBar bar) {}
                 public void onStopTrackingTouch(SeekBar bar) { preview.play(prefs); }
             });
-            box.addView(volumeLabel);
-            box.addView(volume, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            commands.addView(volumeLabel);
+            commands.addView(volume, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             Button commandWait = new Button(this);
             updateCommandWait(commandWait);
             commandWait.setEnabled(transcribe.isChecked());
             commandWait.setOnClickListener(v -> chooseCommandWait(commandWait));
-            box.addView(commandWait);
+            commands.addView(commandWait);
             Button grace = new Button(this);
             Runnable refreshGrace = () -> {
                 int value = graceTenths(this);
@@ -223,7 +1009,7 @@ public final class Listener extends Service {
             grace.setEnabled(transcribe.isChecked());
             grace.setOnClickListener(v -> chooseSeconds("Command grace period (seconds)",
                     COMMAND_GRACE, 0, MAX_GRACE, graceTenths(this), refreshGrace));
-            box.addView(grace);
+            commands.addView(grace);
             transcribe.setOnCheckedChangeListener((button, checked) -> {
                 prefs.edit().putBoolean(TRANSCRIBE_COMMAND, checked).apply();
                 modeHint.setText(commandModeHint(checked));
@@ -238,20 +1024,31 @@ public final class Listener extends Service {
             Button noResponseTimeout = new Button(this);
             updateNoResponseTimeout(noResponseTimeout);
             noResponseTimeout.setOnClickListener(v -> chooseNoResponseTimeout(noResponseTimeout));
-            box.addView(noResponseTimeout);
-            box.addView(destination);
+            response.addView(noResponseTimeout);
+            response.addView(destination);
             Button reset = new Button(this);
             reset.setText("Reset second display to small");
             reset.setOnClickListener(v -> resetDisplay(reset));
-            box.addView(reset);
+            display.addView(reset);
+            Button diagnostics = new Button(this);
+            diagnostics.setText("Listener diagnostics");
+            diagnostics.setOnClickListener(v -> showDiagnostics(prefs));
+            Button processing = new Button(this);
+            processing.setText("Speech and noise");
+            processing.setOnClickListener(v -> showAudioSettings(prefs));
+            wake.addView(processing);
+            tests.addView(diagnostics);
             Button back = new Button(this);
             back.setText("Back to launcher");
             back.setOnClickListener(v -> finish());
-            box.addView(back);
-            setContentView(row);
+            display.addView(back);
+            setContentView(scroll);
         }
         @Override protected void onStart() {
             super.onStart();
+            visibleControls = this;
+            refreshDetector();
+            refreshLastWake();
             toggle.setText(enabled(this) ? "Pause listening" : "Start listening");
         }
         private static final String OVERLAY_KEY = "overlay_display_devices";
@@ -485,7 +1282,7 @@ public final class Listener extends Service {
                 canvas.drawCircle(32, 32, 32, ink);
                 ink.setColor(0xffcafff2);
                 canvas.drawCircle(32, 32, 30, ink);
-                ink.setColor(0xff35ffcf);
+                ink.setColor(badgeColor);
                 canvas.drawCircle(32, 32, 28, ink);
                 ink.setColor(0xff062822);
                 canvas.drawRoundRect(25, 12, 39, 37, 7, 7, ink);
@@ -519,6 +1316,7 @@ public final class Listener extends Service {
             frame.setBackgroundColor(0xff000000);
             frame.setPadding(dp(4), dp(4), dp(4), dp(4));
             badge = new MicBadge(this);
+            bindFeedback(badge);
             frame.addView(badge, new FrameLayout.LayoutParams(dp(64), dp(64), Gravity.TOP | Gravity.LEFT));
             pauseLabel = label(this, "Paused", 18);
             frame.addView(pauseLabel, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -562,7 +1360,10 @@ public final class Listener extends Service {
             // primary display, retaining the in-activity badge if unavailable.
             AlexaTextInput input = textInput;
             boolean onPrimary = visible && input != null && input.showMic();
-            if (!visible && input != null) input.hideMic();
+            if (!visible) {
+                currentWake = null;
+                if (input != null) input.hideMic();
+            }
             badge.setVisibility(visible && !onPrimary ? View.VISIBLE : View.INVISIBLE);
             positionBadge();
         }
@@ -613,7 +1414,7 @@ public final class Listener extends Service {
             int size = Math.round(48 * getResources().getDisplayMetrics().density);
             WindowManager.LayoutParams params = new WindowManager.LayoutParams(size, size,
                     WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
                     android.graphics.PixelFormat.TRANSLUCENT);
             params.gravity = Gravity.TOP | Gravity.RIGHT;
             // Pick a different 48dp cell each time, not just a few pixels of jitter.
@@ -623,6 +1424,7 @@ public final class Listener extends Service {
             params.x = size / 2 + (slot % columns) * size;
             params.y = size / 2 + (slot / columns) * size;
             View view = new Indicator.MicBadge(this);
+            bindFeedback(view);
             try {
                 getSystemService(WindowManager.class).addView(view, params);
                 mic = view;
@@ -695,8 +1497,15 @@ public final class Listener extends Service {
     }
 
     private WakeSound wakeSound;
-    void confirmWake(boolean transcribing) {
+    private volatile WakeEvent detected;
+    private boolean combinedVoskHit;
+
+    void confirmWake(boolean transcribing, WakeEvent event) {
         if (!running || paused(this)) return;
+        currentWake = event;
+        lastWake = event.sample;
+        if (visibleControls != null) visibleControls.refreshLastWake();
+        badgeColor = MINT;
         capturingCommand = transcribing;
         badgeUntil = transcribing ? 0 : SystemClock.uptimeMillis() + 1500;
         if (indicator != null) indicator.updateBadge();
@@ -727,7 +1536,7 @@ public final class Listener extends Service {
                 ActivityOptions.makeBasic().setLaunchDisplayId(id).toBundle());
     }
     final BroadcastReceiver done = new BroadcastReceiver() {
-        public void onReceive(Context c, Intent i) { finishTurn(); }
+        public void onReceive(Context c, Intent i) { responseGuardUntil = 0; finishTurn(); }
     };
     public void onCreate() {
         super.onCreate();
@@ -736,6 +1545,7 @@ public final class Listener extends Service {
         startForeground(1, new Notification.Builder(this,"wake").setSmallIcon(android.R.drawable.ic_btn_speak_now)
                 .setContentTitle("Portal Listener").setContentText("Local wake detection enabled")
                 .setOngoing(true).build());
+        loadProfile(this);
         audio = getSystemService(AudioManager.class);
         wakeSound = new WakeSound(this);
         audio.registerAudioRecordingCallback(recordingChanges, main);
@@ -749,6 +1559,8 @@ public final class Listener extends Service {
     public IBinder onBind(Intent i) { return null; }
     public void onDestroy() {
         running = false;
+        currentWake = null;
+        detected = null;
         capturingCommand = false;
         badgeUntil = 0;
         main.removeCallbacksAndMessages(null);
@@ -883,6 +1695,8 @@ public final class Listener extends Service {
     @SuppressWarnings("deprecation") // Android 9 needs ACQUIRE_CAUSES_WAKEUP to wake from a service.
     void handoff(String request) {
         if (!running || !waiting) return;
+        WakeEvent event = detected;
+        if (benchmark != null || (event != null && event.cancelled)) { finishTurn(); return; }
         pendingRequest = request;
         if (screenReady()) {
             launchAlexa(450);
@@ -954,6 +1768,7 @@ public final class Listener extends Service {
         AlexaTextInput input = textInput;
         if (input != null && pendingRequest != null && !pendingRequest.isEmpty()) {
             if (input.send(pendingRequest)) {
+                responseGuardUntil = SystemClock.elapsedRealtime() + 30000;
                 Log.i(TAG, "Sent typed request");
                 // Typed requests don't need Falcon to take the microphone.
                 // Keep presentation tracking, but re-arm wake detection now.
@@ -967,6 +1782,8 @@ public final class Listener extends Service {
             Log.w(TAG, "Falcon text entry failed: " + input.sendFailure + "; using microphone");
         }
         pendingRequest = null;
+        responseGuardUntil = SystemClock.elapsedRealtime() + 30000;
+        if (currentWake != null) currentWake.handedOff = true;
         sendBroadcast(new Intent(FALCON + ".LISTEN").setClassName(FALCON, FALCON + ".ExtListenReceiver"));
     }
     String model() throws IOException {
@@ -995,7 +1812,9 @@ public final class Listener extends Service {
     private long wakeSamples;
     private long lastRejectionMs = -1000;
 
-    private int wakeTail(String result, boolean allowShortWake, int buffered) throws JSONException {
+    private int wakeTail(String result, boolean allowShortWake, int buffered, int threshold, boolean testing,
+                         short[] recent, int mode) throws JSONException {
+        combinedVoskHit = false;
         JSONObject json = new JSONObject(result);
         boolean partial = json.has("partial");
         JSONArray words = json.optJSONArray(partial ? "partial_result" : "result");
@@ -1010,22 +1829,43 @@ public final class Listener extends Service {
             if (!hey && !allowShortWake) rejection = "hey required";
             else if (prefix > 0 && !(prefix == 1 && "[unk]".equals(words.getJSONObject(0).optString("word"))))
                 rejection = "unexpected prefix";
-            else if (!(confidence >= 0.75)) rejection = "low confidence";
+            boolean standard = confidence >= threshold / 100.0;
+            if (rejection == null && !standard) rejection = "low confidence";
+            float[][] features = null;
+            if (rejection == null) {
+                features = WakeProfile.fingerprint(recent, buffered, wakeSamples,
+                        wake.optDouble("start", -1), wake.optDouble("end", -1));
+                boolean blocked = mode == COMBINED && bank.feedback.rejects(features);
+                if (testing) {
+                    combinedVoskHit = !blocked;
+                    return 0;
+                }
+                if (blocked) rejection = "false-wake match";
+            }
             if (rejection != null) {
                 long now = SystemClock.elapsedRealtime();
-                if (!partial || now - lastRejectionMs >= 1000) {
+                if (!testing && (!partial || now - lastRejectionMs >= 1000)) {
                     Log.i(TAG, "Wake candidate rejected: " + rejection + ", confidence=" + confidence);
+                    Diagnostics.rejected = Diagnostics.score(confidence) + " · " + rejection
+                            + (partial ? " (partial)" : "");
+                    Diagnostics.rejectedCount++;
                     lastRejectionMs = now;
                 }
                 continue;
             }
+            detected = new WakeEvent(this, features);
             // Keep words spoken during detection latency, not the wake phrase or earlier speech.
             long tail = wakeSamples - Math.round(wake.optDouble("end", -1) * 16000);
             if (tail < 0 || tail > buffered) {
                 Log.w(TAG, "Wake timing outside buffer; using live audio");
                 tail = 0;
             }
-            Log.i(TAG, "Wake accepted: confidence=" + confidence + ", bufferedMs=" + tail / 16);
+            Log.i(TAG, "Wake accepted: confidence=" + confidence + ", bufferedMs=" + tail / 16
+                    + ", wordMs=" + Math.round(1000 * (wake.optDouble("end", -1) - wake.optDouble("start", -1)))
+                    + ", feedbackFrames=" + (features == null ? 0 : features.length));
+            Diagnostics.accepted = "Vosk · " + Diagnostics.score(confidence) + " · " + tail / 16 + " ms buffered";
+            Diagnostics.acceptedCount++;
+            Diagnostics.speechDelay = -1;
             return (int) tail;
         }
         return -1;
@@ -1068,12 +1908,13 @@ public final class Listener extends Service {
                 try { request = capture(decoder, speech); }
                 catch (RuntimeException | JSONException e) { Log.w(TAG,"Retrying input: " + e.getClass().getSimpleName()); }
                 reset(decoder);
-                if (running && request != null) {
+                if (running && request != null && benchmark == null) {
                     show("Alexa");
                     waiting=true;
                     String capturedRequest = request;
                     main.post(() -> handoff(capturedRequest));
                     while (running && waiting) SystemClock.sleep(100);
+                    detected = null;
                     SystemClock.sleep(1100);
                 } else SystemClock.sleep(1200);
             }
@@ -1092,8 +1933,14 @@ public final class Listener extends Service {
         // Two seconds of 16 kHz mono PCM16 while Vosk processes the pre-wake audio.
         AudioRecord recorder=new AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION,16000,mono,pcm,
                 Math.max(2 * 16000 * 2,AudioRecord.getMinBufferSize(16000,mono,pcm)*2));
+        Effects effects = new Effects();
+        Benchmark activeTest = null;
+        PersonalDetector matcher = null;
+        int lastMode = -1;
+        boolean blockingPlayback = false;
         try {
             listenerSession = recorder.getAudioSessionId();
+            effects.update(prefs, listenerSession);
             recorder.startRecording();
             if (recorder.getRecordingState()!=AudioRecord.RECORDSTATE_RECORDING) return null;
             short[] samples=new short[16000 / FRAMES_PER_SECOND];
@@ -1109,6 +1956,7 @@ public final class Listener extends Service {
                 int count=recorder.read(samples,0,samples.length);
                 if (count<=0) return null;
                 if (SystemClock.elapsedRealtime() < yieldMicUntil) return null;
+                Diagnostics.measure(samples, count);
                 silent+=count;
                 for (int i=0;i<count;i++) if (samples[i]!=0) { silent=0; break; }
                 if (silent>=80000) {
@@ -1119,35 +1967,119 @@ public final class Listener extends Service {
                     }
                     return null;
                 }
+                if (frames % 5 == 0) effects.update(prefs, listenerSession);
+                Benchmark test = benchmark;
+                if (test != activeTest) {
+                    reset(decoder);
+                    voice.clearSpeech();
+                    buffered = 0;
+                    activeTest = test;
+                    if (test == null) continue; // discard the last test frame
+                }
+                if (test != null && test.request != 0) {
+                    test.frame(this, decoder, samples, count, prefs);
+                    continue;
+                }
+                voice.process(samples, count, true);
+                noiseFloor = (int)Math.round(voice.floor);
+                if (test != null) {
+                    test.frame(this, decoder, samples, count, prefs);
+                    continue;
+                }
+                if (frames % 2 == 0) {
+                    boolean pause = false;
+                    if (SystemClock.elapsedRealtime() < responseGuardUntil && prefs.getBoolean(GUARD, false)) {
+                        for (AudioPlaybackConfiguration player : audio.getActivePlaybackConfigurations()) {
+                            if (player.getAudioAttributes().getContentType() == AudioAttributes.CONTENT_TYPE_SPEECH) {
+                                pause = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (pause != blockingPlayback) {
+                        blockingPlayback = pause;
+                        reset(decoder);
+                        buffered = 0;
+                        show(pause ? "Ignoring reply audio" : "Listening");
+                    }
+                }
+                if (blockingPlayback) continue;
+                int mode = detector(prefs);
+                if (mode != lastMode || (matcher != null && matcher.bank != bank)) {
+                    reset(decoder);
+                    lastMode = mode;
+                    buffered = 0;
+                }
+                if (buffered == 0) matcher = mode == STANDARD ? null : new PersonalDetector(bank, -1);
                 // Keep the audio from before detection so fast command words aren't lost.
                 int retained = Math.min(buffered, recent.length - count);
                 System.arraycopy(recent, buffered - retained, recent, 0, retained);
                 System.arraycopy(samples, 0, recent, retained, count);
                 buffered = retained + count;
-                wakeSamples += count;
-                String result = feed(decoder, samples, count, true);
-                int tail = result == null ? -1 : wakeTail(result, prefs.getBoolean(ALLOW_SHORT_WAKE, true), buffered);
-                if (tail >= 0) {
+                int tail = -1;
+                if (mode != PERSONAL) {
+                    wakeSamples += count;
+                    String result = feed(decoder, samples, count, true);
+                    if (result != null) tail = wakeTail(result, prefs.getBoolean(ALLOW_SHORT_WAKE, true),
+                            buffered, sensitivity(prefs).percent, false, recent, mode);
+                }
+                if (tail < 0 && matcher != null) {
+                    float[][] match = matcher.feed(samples, count, voice.floor);
+                    if (match != null) {
+                        tail = Math.min(buffered, matcher.tail);
+                        detected = new WakeEvent(this, match);
+                        Diagnostics.accepted = "Personal · " + tail / 16 + " ms buffered";
+                        Diagnostics.acceptedCount++;
+                        Diagnostics.speechDelay = -1;
+                        Log.i(TAG, "Wake accepted: personal, bufferedMs=" + tail / 16);
+                    }
+                }
+                if (tail >= 0 && benchmark == null) {
+                    lastColor = MINT;
                     boolean transcribing = prefs.getBoolean(TRANSCRIBE_COMMAND, true);
-                    main.post(() -> confirmWake(transcribing));
+                    WakeEvent event = detected;
+                    main.post(() -> {
+                        confirmWake(transcribing, event);
+                        if (!transcribing) main.postDelayed(() -> {
+                            if (currentWake == event) currentWake = null;
+                            if (detected == event) detected = null;
+                        }, 2600);
+                    });
                     if (!transcribing) return "";
                     String command;
                     try {
                         System.arraycopy(recent, buffered - tail, recent, 0, tail);
+                        Diagnostics.phase = "Waiting for command";
                         command = transcribe(recorder, speech, recent, tail, samples);
                     } catch (JSONException | RuntimeException e) {
                         // JSON exception messages may contain the recognition result.
+                        Diagnostics.ended = e.getClass().getSimpleName();
                         Log.w(TAG, "Command capture ended: " + e.getClass().getSimpleName());
                         return null;
                     } finally {
+                        Diagnostics.phase = null;
                         // End the badge on every exit, including silence, mic loss and decoder errors.
                         main.post(() -> {
                             if (!running) return;
                             capturingCommand = false;
                             if (indicator != null) indicator.updateBadge();
+                            else currentWake = null;
+                            if (detected == event && !event.cancelled) detected = null;
+                            if (event.cancelled) main.postDelayed(() -> {
+                                if (detected == event) detected = null;
+                                if (currentWake == event) currentWake = null;
+                            }, 2000);
                         });
                     }
-                    if (command != null) return command;
+                    if (command != null && !event.cancelled) return command;
+                    if (event.cancelled) {
+                        // Do not replace a held badge with another wake while reporting feedback.
+                        while (running && currentWake == event) {
+                            if (recorder.read(samples, 0, samples.length) <= 0) return null;
+                            if (SystemClock.elapsedRealtime() < yieldMicUntil) return null;
+                        }
+                        if (detected == event) detected = null;
+                    }
                     // Re-arm immediately without replaying the previous wake or reopening the mic.
                     reset(decoder);
                     buffered = 0;
@@ -1156,6 +2088,8 @@ public final class Listener extends Service {
             }
             return null;
         } finally {
+            if (activeTest != null) activeTest.abort();
+            effects.release();
             recorder.release();
         }
     }
@@ -1163,18 +2097,28 @@ public final class Listener extends Service {
     private static final int MAX_COMMAND_FRAMES = 10 * FRAMES_PER_SECOND;
 
     private String endCapture(long start, String reason, String command) {
+        Diagnostics.ended = reason + " · " + (SystemClock.elapsedRealtime() - start) + " ms";
         Log.i(TAG, "Command capture ended: " + reason + ", elapsedMs="
-                + (SystemClock.elapsedRealtime() - start));
+                + (SystemClock.elapsedRealtime() - start) + ", vadHoldMs=" + Diagnostics.heldMs);
         return command;
     }
 
     String transcribe(AudioRecord recorder, long speech, short[] recent, int buffered, short[] samples)
             throws JSONException {
         long start = SystemClock.elapsedRealtime();
+        Diagnostics.heldMs = 0;
         Log.i(TAG, "Command capture started");
         if (speech == 0) return endCapture(start, "decoder unavailable", null);
         reset(speech);
         String result = buffered == 0 ? null : feed(speech, recent, buffered, true);
+        SharedPreferences settings = getSharedPreferences("state", MODE_PRIVATE);
+        boolean vad = settings.getBoolean(VAD, true);
+        boolean cue = settings.getInt(WAKE_VOLUME, DEFAULT_WAKE_VOLUME) > 0;
+        Log.i(TAG, "Capture settings: vad=" + vad + ", floorDb=" + noiseFloor
+                + ", graceMs=" + graceTenths(this) * 100 + ", waitMs=" + commandWaitTenths(this) * 100);
+        voice.clearSpeech();
+        int voiceUntil = -1;
+        boolean talking = false;
         final int graceFrames = graceTenths(this) * FRAMES_PER_SECOND / 10;
         int commandStartFrame = -1;
         long commandStartTime = 0;
@@ -1183,6 +2127,8 @@ public final class Listener extends Service {
         StringBuilder command = new StringBuilder();
         for (int frames = 0; ; frames++) {
             if (!running) return endCapture(start, "listener stopped", null);
+            if (detected != null && detected.cancelled) return endCapture(start, "cancelled by user", null);
+            if (benchmark != null) return endCapture(start, "benchmark opened", null);
             if (SystemClock.elapsedRealtime() < yieldMicUntil)
                 return endCapture(start, "microphone yielded", null);
             if (frames % 4 == 0 && occupied(recorder))
@@ -1213,16 +2159,25 @@ public final class Listener extends Service {
             if (commandStartFrame < 0 && (segmentStarted || command.length() > 0)) {
                 commandStartFrame = frames;
                 commandStartTime = SystemClock.elapsedRealtime();
+                Diagnostics.speechDelay = commandStartTime - start;
                 Log.i(TAG, "Command speech detected, waitMs=" + (commandStartTime - start));
             }
-            if (!segmentStarted && frames >= deadline) {
+            boolean holding = frames < voiceUntil;
+            if (holding && !segmentStarted && frames >= deadline) Diagnostics.heldMs += 100;
+            boolean speaking = talking || (!vad && segmentStarted);
+            boolean gap = !speaking && (holding || segmentStarted || command.length() > 0);
+            color(speaking ? BLUE : gap ? AMBER : MINT);
+            Diagnostics.phase = speaking ? "Speech detected" : gap ? "Waiting for continuation" : "Waiting for command";
+            if (!segmentStarted && !holding && frames >= deadline) {
                 if (command.length() == 0) return endCapture(start, "wake wait expired", null);
                 return endCapture(start, "continuation window closed", command.toString());
             }
+            if (commandStartFrame < 0 && frames >= 8 * FRAMES_PER_SECOND + MAX_COMMAND_FRAMES)
+                return endCapture(start, "activity without recognized words", null);
             if (commandStartFrame >= 0 && (frames - commandStartFrame >= MAX_COMMAND_FRAMES
                     || SystemClock.elapsedRealtime() - commandStartTime >= 10000)) {
                 // Never submit a known-incomplete command while another segment is in progress.
-                if (command.length() > 0 && !segmentStarted)
+                if (command.length() > 0 && !segmentStarted && !talking)
                     return endCapture(start, "capture limit after final segment", command.toString());
                 return endCapture(start, "capture limit without complete command", null);
             }
@@ -1230,6 +2185,10 @@ public final class Listener extends Service {
             if (count <= 0) return endCapture(start, "audio read failed: " + count, null);
             if (SystemClock.elapsedRealtime() < yieldMicUntil)
                 return endCapture(start, "microphone yielded", null);
+            Diagnostics.measure(samples, count);
+            // Ignore the cue for activity decisions only. Never discard command audio.
+            talking = vad && (!cue || frames >= 5) && voice.process(samples, count, false);
+            if (talking) voiceUntil = frames + 7; // allow a partial result to catch up
             result = feed(speech, samples, count, !segmentStarted);
         }
     }
