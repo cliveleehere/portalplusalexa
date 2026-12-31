@@ -10,14 +10,15 @@ Turn off **Also wake on "Alexa" alone** to require **Hey Alexa**. Both wake phra
 
 - **Transcribe full command on (default):** Say the command with the wake phrase or pause briefly. If Listener recognizes only the wake phrase, it waits for a command, then resumes listening without opening Falcon. With **Portal Listener typed requests** enabled in Android Accessibility, recognized commands go to Falcon’s **Send a message to Alexa** field. If text entry is unavailable after a command is recognized, Falcon can open its microphone instead.
 - **Transcribe full command off:** The wake phrase opens Falcon immediately. Wait for Alexa’s cue before speaking.
-- **Wait after wake word** controls how long Listener waits for the first recognized words after Vosk finalizes a wake phrase alone. Choose 1.0–8.0 seconds in 0.1-second steps (default 3.0). Capture is limited to 10 seconds from wake detection.
+- **Wait after wake word** controls how long Listener waits for the first recognized words after local wake detection. The wake detector accepts a leading unknown sound before the wake phrase and requires 0.75 confidence for Alexa. Its word timing separates the command from the wake phrase without asking the transcriber to recognize the wake phrase again. Choose 1.0–8.0 seconds in 0.1-second steps (default 3.0). The 10-second command limit starts when the recognizer first detects command words, not at wake detection. Continuing after a pause does not restart the timer.
+- **Command grace period** sets how long to wait after the recognizer finalizes a segment. Choose 0.0–3.0 seconds in 0.1-second steps (default 0.9). A longer grace period accommodates pauses but delays sending; 0.0 sends immediately. The setting is saved and disabled when transcription is off. Diagnostic logs report wake candidate confidence, timing, stop reasons and text-entry failures, not spoken words or audio.
 - **Wake sound volume** controls the Soft Spring cue (default 75%). Release the slider to preview it. Set it to 0% to mute the cue without changing system volume. Both the slider and the wait setting are disabled when transcription is off.
 
 ## Microphone and display
 
 The firmware requires a visible activity for microphone access. Listener uses a small simulated display (`160x120/120`) that stays black while listening and shows **Paused** when paused.
 
-On wake, a solid mint microphone badge appears for 1.5 seconds. With the accessibility service connected, it chooses one of six positions at the upper right of the main screen without repeating the last position or intercepting taps. Otherwise it appears on the translucent simulated display, where its position shifts once a minute.
+With transcription on, the solid mint microphone badge stays visible from wake detection through the pause and command capture. It disappears when capture finishes, times out, or is interrupted. With transcription off, the badge confirms the wake for 1.5 seconds; Falcon handles listening. With the accessibility service connected, it chooses one of six positions at the upper right of the main screen without repeating the last position or intercepting taps. Otherwise it appears on the translucent simulated display, where its position shifts once a minute.
 
 Listener waits when the microphone is muted, another recorder is active before capture, or Android reports a call. It retries failed or silent inputs and resets the recognizer between sessions. It does not reboot the device, override mute, or force-stop other apps.
 

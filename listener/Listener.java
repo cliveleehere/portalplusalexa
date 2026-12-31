@@ -29,6 +29,12 @@ public final class Listener extends Service {
     static final String COMMAND_WAIT = "command_wait_tenths";
     static final int MIN_COMMAND_WAIT = 10, MAX_COMMAND_WAIT = 80;
     static final int FRAMES_PER_SECOND = 10;
+    static final String COMMAND_GRACE = "command_grace_tenths";
+    static final int DEFAULT_GRACE = 9, MAX_GRACE = 30;
+    static int graceTenths(Context context) {
+        int value = context.getSharedPreferences("state", MODE_PRIVATE).getInt(COMMAND_GRACE, DEFAULT_GRACE);
+        return Math.max(0, Math.min(MAX_GRACE, value));
+    }
     static final String HOME = "com.immortal.launcher", SIM = FALCON + ".SIMActivity";
     static final String AFTER_ALEXA = "after_alexa_package", NO_RESPONSE_TIMEOUT = "no_response_timeout_seconds";
     static final int DEFAULT_NO_RESPONSE_TIMEOUT = 12, MIN_NO_RESPONSE_TIMEOUT = 3,
@@ -42,7 +48,8 @@ public final class Listener extends Service {
     static native void close(long handle);
     static volatile String status = "Starting";
     static Indicator indicator;
-    static long badgeUntil;
+    static boolean capturingCommand;
+    static long badgeUntil; // Brief wake confirmation only when Falcon takes the microphone.
     static volatile AlexaTextInput textInput;
     final Handler main = new Handler(Looper.getMainLooper());
     volatile boolean running, waiting;
@@ -206,10 +213,22 @@ public final class Listener extends Service {
             commandWait.setEnabled(transcribe.isChecked());
             commandWait.setOnClickListener(v -> chooseCommandWait(commandWait));
             box.addView(commandWait);
+            Button grace = new Button(this);
+            Runnable refreshGrace = () -> {
+                int value = graceTenths(this);
+                grace.setText("Command grace period: " + formatTenths(value)
+                        + (value == 10 ? " second" : " seconds"));
+            };
+            refreshGrace.run();
+            grace.setEnabled(transcribe.isChecked());
+            grace.setOnClickListener(v -> chooseSeconds("Command grace period (seconds)",
+                    COMMAND_GRACE, 0, MAX_GRACE, graceTenths(this), refreshGrace));
+            box.addView(grace);
             transcribe.setOnCheckedChangeListener((button, checked) -> {
                 prefs.edit().putBoolean(TRANSCRIBE_COMMAND, checked).apply();
                 modeHint.setText(commandModeHint(checked));
                 commandWait.setEnabled(checked);
+                grace.setEnabled(checked);
                 volume.setEnabled(checked);
                 volumeLabel.setAlpha(checked ? 1f : 0.5f);
             });
@@ -407,7 +426,7 @@ public final class Listener extends Service {
             NumberPicker seconds = new NumberPicker(this);
             seconds.setMinValue(min);
             seconds.setMaxValue(max);
-            if (COMMAND_WAIT.equals(key)) {
+            if (COMMAND_WAIT.equals(key) || COMMAND_GRACE.equals(key)) {
                 String[] labels = new String[max - min + 1];
                 for (int i = min; i <= max; i++) labels[i - min] = formatTenths(i);
                 seconds.setDisplayedValues(labels);
@@ -532,10 +551,13 @@ public final class Listener extends Service {
             badge.removeCallbacks(hideBadge);
             boolean isPaused = paused(this);
             pauseLabel.setVisibility(isPaused ? View.VISIBLE : View.INVISIBLE);
-            if (isPaused) badgeUntil = 0;
+            if (isPaused) {
+                capturingCommand = false;
+                badgeUntil = 0;
+            }
             long remaining = badgeUntil - SystemClock.uptimeMillis();
-            boolean visible = remaining > 0;
-            if (visible) badge.postDelayed(hideBadge, remaining);
+            boolean visible = capturingCommand || remaining > 0;
+            if (!capturingCommand && remaining > 0) badge.postDelayed(hideBadge, remaining);
             // Android composites the simulated display at 80% opacity. Prefer the
             // primary display, retaining the in-activity badge if unavailable.
             AlexaTextInput input = textInput;
@@ -629,10 +651,13 @@ public final class Listener extends Service {
             super.onDestroy();
         }
 
+        String sendFailure;
         boolean send(String request) {
+            sendFailure = "no active window";
             AccessibilityNodeInfo root = getRootInActiveWindow();
             if (root == null) return false;
             try {
+                sendFailure = "Falcon not focused";
                 if (root.getPackageName() == null || !FALCON.contentEquals(root.getPackageName())) return false;
                 return sendFrom(root, request);
             } finally {
@@ -644,15 +669,19 @@ public final class Listener extends Service {
             List<AccessibilityNodeInfo> fields = root.findAccessibilityNodeInfosByViewId(FALCON + ":id/message");
             List<AccessibilityNodeInfo> buttons = root.findAccessibilityNodeInfosByViewId(FALCON + ":id/send_button");
             try {
+                sendFailure = "message or send control missing";
                 if (fields.size() != 1 || buttons.size() != 1) return false;
                 AccessibilityNodeInfo field = fields.get(0), button = buttons.get(0);
+                sendFailure = "controls not ready";
                 if (!field.isEditable() || !field.isVisibleToUser() || !button.isVisibleToUser()
-                        || !button.isEnabled() || !button.isClickable()) return false;
+                        || !button.isClickable()) return false;
                 CharSequence existing = field.isShowingHintText() ? "" : field.getText();
                 Bundle arguments = new Bundle();
                 arguments.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, request);
+                sendFailure = "text entry failed";
                 if (!field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, arguments)) return false;
-                if (button.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true;
+                sendFailure = "send not ready";
+                if (button.refresh() && button.isEnabled() && button.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true;
                 // Restore the original field contents if Send wasn't invoked.
                 arguments.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
                         existing == null ? "" : existing);
@@ -666,9 +695,10 @@ public final class Listener extends Service {
     }
 
     private WakeSound wakeSound;
-    void confirmWake() {
+    void confirmWake(boolean transcribing) {
         if (!running || paused(this)) return;
-        badgeUntil = SystemClock.uptimeMillis() + 1500;
+        capturingCommand = transcribing;
+        badgeUntil = transcribing ? 0 : SystemClock.uptimeMillis() + 1500;
         if (indicator != null) indicator.updateBadge();
         wakeSound.play(getSharedPreferences("state", MODE_PRIVATE));
     }
@@ -719,6 +749,7 @@ public final class Listener extends Service {
     public IBinder onBind(Intent i) { return null; }
     public void onDestroy() {
         running = false;
+        capturingCommand = false;
         badgeUntil = 0;
         main.removeCallbacksAndMessages(null);
         wakeSound.release();
@@ -868,8 +899,11 @@ public final class Listener extends Service {
     void awaitScreen(long deadline) {
         if (!running || !waiting || screenWake == null) return;
         if (screenReady()) {
-            // Give Falcon's text field extra time to resume after the display wakes.
-            launchAlexa(900);
+            // Immortal opens its photo frame just after screen-on. Let it settle
+            // before launching Falcon, keeping the same 900 ms typed handoff delay.
+            if (pendingRequest != null && !pendingRequest.isEmpty())
+                main.postDelayed(() -> launchAlexa(450), 450);
+            else launchAlexa(900);
         } else if (SystemClock.uptimeMillis() < deadline) {
             main.postDelayed(() -> awaitScreen(deadline), 100);
         } else {
@@ -902,7 +936,7 @@ public final class Listener extends Service {
             if (pendingRequest.isEmpty() && !getSharedPreferences("state", 0).getBoolean(TRANSCRIBE_COMMAND, true)) {
                 deliverRequest();
             } else {
-                textDeadline = SystemClock.uptimeMillis() + listenDelay + 1400;
+                textDeadline = SystemClock.uptimeMillis() + listenDelay + 2400;
                 main.postDelayed(deliverRequest, listenDelay);
             }
         } catch (ActivityNotFoundException | SecurityException e) {
@@ -930,7 +964,7 @@ public final class Listener extends Service {
                 main.postDelayed(deliverRequest, 100);
                 return;
             }
-            Log.w(TAG, "Falcon text field unavailable; using microphone");
+            Log.w(TAG, "Falcon text entry failed: " + input.sendFailure + "; using microphone");
         }
         pendingRequest = null;
         sendBroadcast(new Intent(FALCON + ".LISTEN").setClassName(FALCON, FALCON + ".ExtListenReceiver"));
@@ -957,18 +991,44 @@ public final class Listener extends Service {
         }
         return dir.getAbsolutePath();
     }
-    static boolean match(String result, boolean allowShortWake) throws JSONException {
+    // Vosk word times are relative to the decoder stream, not the current AudioRecord.
+    private long wakeSamples;
+    private long lastRejectionMs = -1000;
+
+    private int wakeTail(String result, boolean allowShortWake, int buffered) throws JSONException {
         JSONObject json = new JSONObject(result);
-        JSONArray words = json.optJSONArray(json.has("partial") ? "partial_result" : "result");
-        if (words == null || words.length() == 0) return false;
-        // Match only the opening words, even if the command has already started.
-        JSONObject wake = words.getJSONObject(0);
-        if ("hey".equals(wake.optString("word")) && words.length() >= 2) {
-            wake = words.getJSONObject(1);
-        } else if (!allowShortWake) {
-            return false;
+        boolean partial = json.has("partial");
+        JSONArray words = json.optJSONArray(partial ? "partial_result" : "result");
+        if (words == null) return -1;
+        for (int i = 0; i < words.length(); i++) {
+            JSONObject wake = words.getJSONObject(i);
+            if (!"alexa".equals(wake.optString("word"))) continue;
+            boolean hey = i > 0 && "hey".equals(words.getJSONObject(i - 1).optString("word"));
+            int prefix = hey ? i - 1 : i;
+            double confidence = wake.optDouble("conf", 0);
+            String rejection = null;
+            if (!hey && !allowShortWake) rejection = "hey required";
+            else if (prefix > 0 && !(prefix == 1 && "[unk]".equals(words.getJSONObject(0).optString("word"))))
+                rejection = "unexpected prefix";
+            else if (!(confidence >= 0.75)) rejection = "low confidence";
+            if (rejection != null) {
+                long now = SystemClock.elapsedRealtime();
+                if (!partial || now - lastRejectionMs >= 1000) {
+                    Log.i(TAG, "Wake candidate rejected: " + rejection + ", confidence=" + confidence);
+                    lastRejectionMs = now;
+                }
+                continue;
+            }
+            // Keep words spoken during detection latency, not the wake phrase or earlier speech.
+            long tail = wakeSamples - Math.round(wake.optDouble("end", -1) * 16000);
+            if (tail < 0 || tail > buffered) {
+                Log.w(TAG, "Wake timing outside buffer; using live audio");
+                tail = 0;
+            }
+            Log.i(TAG, "Wake accepted: confidence=" + confidence + ", bufferedMs=" + tail / 16);
+            return (int) tail;
         }
-        return "alexa".equals(wake.optString("word")) && wake.optDouble("conf", 0) >= 0.75;
+        return -1;
     }
     boolean occupied(AudioRecord own) {
         if (audio.getMode()!=AudioManager.MODE_NORMAL || audio.isMicrophoneMute()) return true;
@@ -1006,7 +1066,7 @@ public final class Listener extends Service {
                 }
                 String request = null;
                 try { request = capture(decoder, speech); }
-                catch (RuntimeException | JSONException e) { Log.w(TAG,"Retrying input",e); }
+                catch (RuntimeException | JSONException e) { Log.w(TAG,"Retrying input: " + e.getClass().getSimpleName()); }
                 reset(decoder);
                 if (running && request != null) {
                     show("Alexa");
@@ -1029,8 +1089,9 @@ public final class Listener extends Service {
     String capture(long decoder, long speech) throws JSONException {
         SharedPreferences prefs = getSharedPreferences("state", MODE_PRIVATE);
         int mono=AudioFormat.CHANNEL_IN_MONO, pcm=AudioFormat.ENCODING_PCM_16BIT;
+        // Two seconds of 16 kHz mono PCM16 while Vosk processes the pre-wake audio.
         AudioRecord recorder=new AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION,16000,mono,pcm,
-                Math.max(16000,AudioRecord.getMinBufferSize(16000,mono,pcm)*2));
+                Math.max(2 * 16000 * 2,AudioRecord.getMinBufferSize(16000,mono,pcm)*2));
         try {
             listenerSession = recorder.getAudioSessionId();
             recorder.startRecording();
@@ -1063,12 +1124,29 @@ public final class Listener extends Service {
                 System.arraycopy(recent, buffered - retained, recent, 0, retained);
                 System.arraycopy(samples, 0, recent, retained, count);
                 buffered = retained + count;
+                wakeSamples += count;
                 String result = feed(decoder, samples, count, true);
-                if (result != null && match(result, prefs.getBoolean(ALLOW_SHORT_WAKE, true))) {
-                    main.post(this::confirmWake);
-                    if (!prefs.getBoolean(TRANSCRIBE_COMMAND, true)) return "";
-                    if (speech == 0) return null;
-                    String command = transcribe(recorder, speech, recent, buffered, samples);
+                int tail = result == null ? -1 : wakeTail(result, prefs.getBoolean(ALLOW_SHORT_WAKE, true), buffered);
+                if (tail >= 0) {
+                    boolean transcribing = prefs.getBoolean(TRANSCRIBE_COMMAND, true);
+                    main.post(() -> confirmWake(transcribing));
+                    if (!transcribing) return "";
+                    String command;
+                    try {
+                        System.arraycopy(recent, buffered - tail, recent, 0, tail);
+                        command = transcribe(recorder, speech, recent, tail, samples);
+                    } catch (JSONException | RuntimeException e) {
+                        // JSON exception messages may contain the recognition result.
+                        Log.w(TAG, "Command capture ended: " + e.getClass().getSimpleName());
+                        return null;
+                    } finally {
+                        // End the badge on every exit, including silence, mic loss and decoder errors.
+                        main.post(() -> {
+                            if (!running) return;
+                            capturingCommand = false;
+                            if (indicator != null) indicator.updateBadge();
+                        });
+                    }
                     if (command != null) return command;
                     // Re-arm immediately without replaying the previous wake or reopening the mic.
                     reset(decoder);
@@ -1082,46 +1160,77 @@ public final class Listener extends Service {
         }
     }
 
+    private static final int MAX_COMMAND_FRAMES = 10 * FRAMES_PER_SECOND;
+
+    private String endCapture(long start, String reason, String command) {
+        Log.i(TAG, "Command capture ended: " + reason + ", elapsedMs="
+                + (SystemClock.elapsedRealtime() - start));
+        return command;
+    }
+
     String transcribe(AudioRecord recorder, long speech, short[] recent, int buffered, short[] samples)
             throws JSONException {
+        long start = SystemClock.elapsedRealtime();
+        Log.i(TAG, "Command capture started");
+        if (speech == 0) return endCapture(start, "decoder unavailable", null);
         reset(speech);
-        String result = feed(speech, recent, buffered, false);
-        boolean wakeOnly = false;
-        boolean commandStarted = false;
-        int commandStartDeadline = 0;
-        for (int frames = 0; frames <= 100; frames++) {
+        String result = buffered == 0 ? null : feed(speech, recent, buffered, true);
+        final int graceFrames = graceTenths(this) * FRAMES_PER_SECOND / 10;
+        int commandStartFrame = -1;
+        long commandStartTime = 0;
+        boolean segmentStarted = false;
+        int deadline = commandWaitTenths(this) * FRAMES_PER_SECOND / 10;
+        StringBuilder command = new StringBuilder();
+        for (int frames = 0; ; frames++) {
+            if (!running) return endCapture(start, "listener stopped", null);
+            if (SystemClock.elapsedRealtime() < yieldMicUntil)
+                return endCapture(start, "microphone yielded", null);
+            if (frames % 4 == 0 && occupied(recorder))
+                return endCapture(start, "microphone unavailable", null);
             if (result != null) {
                 JSONObject decoded = new JSONObject(result);
                 if (decoded.has("partial")) {
-                    commandStarted |= !decoded.optString("partial").trim().isEmpty();
+                    String partial = decoded.optString("partial").trim();
+                    if (command.length() == 0 && partial.matches("hey|(?:hey )?alexa")) partial = "";
+                    segmentStarted |= !partial.isEmpty();
                 } else {
                     String text = decoded.optString("text").trim();
-                    if (text.matches("(?:hey )?alexa .+"))
-                        return text.replaceFirst("^(?:hey )?alexa +", "");
-                    if (text.matches("(?:hey )?alexa")) {
-                        commandStarted = false;
-                        // Vosk can end the first segment during a pause after the wake word.
-                        // Keep the mic for the next segment instead of starting Falcon mid-command.
-                        wakeOnly = true;
-                        commandStartDeadline = frames + commandWaitTenths(this) * FRAMES_PER_SECOND / 10;
-                    } else if (wakeOnly && !text.isEmpty()) {
-                        return text;
-                    } else if (!text.isEmpty()) {
-                        return null;
-                    } else {
-                        commandStarted = false;
+                    segmentStarted = false;
+                    if (command.length() == 0 && text.matches("(?:hey )?alexa(?: .*)?")) {
+                        text = text.replaceFirst("^(?:hey )?alexa *", "");
+                        if (text.isEmpty()) commandStartFrame = -1;
+                        deadline = frames + commandWaitTenths(this) * FRAMES_PER_SECOND / 10;
+                    }
+                    if (!text.isEmpty()) {
+                        // A Vosk endpoint may just be a pause in a longer command.
+                        if (command.length() > 0) command.append(' ');
+                        command.append(text);
+                        deadline = frames + graceFrames;
+                        Log.i(TAG, "Command segment finalized; waiting for continuation");
                     }
                 }
             }
-            if (frames == 100 || (wakeOnly && !commandStarted && frames >= commandStartDeadline))
-                break;
-            if (!running || SystemClock.elapsedRealtime() < yieldMicUntil
-                    || (frames % 4 == 0 && occupied(recorder))) return null;
+            if (commandStartFrame < 0 && (segmentStarted || command.length() > 0)) {
+                commandStartFrame = frames;
+                commandStartTime = SystemClock.elapsedRealtime();
+                Log.i(TAG, "Command speech detected, waitMs=" + (commandStartTime - start));
+            }
+            if (!segmentStarted && frames >= deadline) {
+                if (command.length() == 0) return endCapture(start, "wake wait expired", null);
+                return endCapture(start, "continuation window closed", command.toString());
+            }
+            if (commandStartFrame >= 0 && (frames - commandStartFrame >= MAX_COMMAND_FRAMES
+                    || SystemClock.elapsedRealtime() - commandStartTime >= 10000)) {
+                // Never submit a known-incomplete command while another segment is in progress.
+                if (command.length() > 0 && !segmentStarted)
+                    return endCapture(start, "capture limit after final segment", command.toString());
+                return endCapture(start, "capture limit without complete command", null);
+            }
             int count = recorder.read(samples, 0, samples.length);
-            if (count <= 0) return null;
-            if (SystemClock.elapsedRealtime() < yieldMicUntil) return null;
-            result = feed(speech, samples, count, wakeOnly && !commandStarted);
+            if (count <= 0) return endCapture(start, "audio read failed: " + count, null);
+            if (SystemClock.elapsedRealtime() < yieldMicUntil)
+                return endCapture(start, "microphone yielded", null);
+            result = feed(speech, samples, count, !segmentStarted);
         }
-        return null;
     }
 }

@@ -8,12 +8,12 @@ Use **[Portal Listener](listener/README.md)** on a first-generation Portal+ runn
 
 ## Ask Alexa
 
-Say **Alexa** or **Hey Alexa**. A mint microphone badge appears for 1.5 seconds to confirm detection.
+Say **Alexa** or **Hey Alexa**. The mint microphone badge stays visible while Portal Listener waits for and records your command. With transcription off, it briefly confirms wake detection before Falcon takes over.
 
 - **Transcribe full command on (default):** Enable **Portal Listener typed requests** in Android Accessibility. Say “Alexa, what’s the weather?” or pause after “Alexa” and listen for the Soft Spring cue. Listener transcribes locally and sends the command to Falcon. **If no command is recognized, Falcon stays closed** and listening resumes.
 - **Transcribe full command off:** The wake phrase opens Falcon immediately. Wait for Alexa’s own cue before speaking. Portal Listener does not play Soft Spring in this mode.
 
-**Wait after wake word** defaults to 3 seconds (adjustable from 1 to 8 seconds). **Wake sound volume** defaults to 75%. Release the slider to preview the sound, or set it to 0% to mute it without changing system volume.
+**Wait after wake word** defaults to 3 seconds (adjustable from 1 to 8 seconds). The 10-second speaking window starts with the first recognized command words. **Command grace period** adds 0.0–3.0 seconds after a segment to catch continued speech (default 0.9 seconds). **Wake sound volume** defaults to 75%. Release the slider to preview the sound, or set it to 0% to mute it without changing system volume.
 
 ## Second display
 
