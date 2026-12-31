@@ -26,6 +26,22 @@ public final class Listener extends Service {
     static final String MIC = "android.permission.RECORD_AUDIO";
     static final String ALLOW_SHORT_WAKE = "allow_short_wake";
     static final String TRANSCRIBE_COMMAND = "transcribe_command";
+    static final String CUSTOM_COMMAND = "custom_command.";
+
+    static String commandPhrase(String text) {
+        return text.trim().toLowerCase(Locale.ROOT).replaceAll("\\s+", " ");
+    }
+
+    static Map<String, String> launcherApps(Context context) {
+        PackageManager packages = context.getPackageManager();
+        Intent launcher = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+        Map<String, String> apps = new HashMap<>();
+        for (ResolveInfo app : packages.queryIntentActivities(launcher, 0)) {
+            apps.put(app.activityInfo.packageName,
+                    packages.getApplicationLabel(app.activityInfo.applicationInfo).toString());
+        }
+        return apps;
+    }
     static final String COMMAND_WAIT = "command_wait_tenths";
     static final int MIN_COMMAND_WAIT = 10, MAX_COMMAND_WAIT = 80;
     static final int FRAMES_PER_SECOND = 10;
@@ -153,7 +169,11 @@ public final class Listener extends Service {
     static final class LastWake {
         final long time = System.currentTimeMillis();
         final float[][] features;
-        LastWake(float[][] features) { this.features = features; }
+        final String source;
+        LastWake(float[][] features, String source) {
+            this.features = features;
+            this.source = source;
+        }
 
         String unavailable(WakeProfile p) {
             if (features == null) return "Wake audio too short, quiet or outside the buffer to train";
@@ -168,9 +188,9 @@ public final class Listener extends Service {
         final LastWake sample;
         final Listener service;
         volatile boolean cancelled, handedOff;
-        WakeEvent(Listener service, float[][] features) {
+        WakeEvent(Listener service, float[][] features, String source) {
             this.service = service;
-            sample = new LastWake(features);
+            sample = new LastWake(features, source);
         }
     }
 
@@ -851,7 +871,8 @@ public final class Listener extends Service {
             LastWake sample = lastWake;
             String reason = sample == null ? "Waiting for the first wake since app start or training reset" : sample.unavailable(loadProfile(this).feedback);
             String time = sample == null ? "" : "Last wake: " +
-                    android.text.format.DateFormat.format("MMM d, HH:mm:ss", sample.time);
+                    android.text.format.DateFormat.format("MMM d, HH:mm:ss", sample.time)
+                    + " · " + sample.source;
             lastWakeLabel.setText(reason == null ? time : time.isEmpty() ? reason : time + " · " + reason);
             report.setEnabled(reason == null);
             report.setOnClickListener(v -> {
@@ -942,6 +963,8 @@ public final class Listener extends Service {
             report = new Button(this);
             report.setText("Mark last wake as false");
             listening.addView(report);
+            listening.addView(label(this,
+                    "False-wake reports help block similar sounds in Personal and Combined modes only. Standard mode saves reports but doesn't use them.", 16));
             SharedPreferences prefs = getSharedPreferences("state", MODE_PRIVATE);
             loadProfile(this);
             detectorButton = new Button(this);
@@ -1010,6 +1033,12 @@ public final class Listener extends Service {
             grace.setOnClickListener(v -> chooseSeconds("Command grace period (seconds)",
                     COMMAND_GRACE, 0, MAX_GRACE, graceTenths(this), refreshGrace));
             commands.addView(grace);
+            Button customCommands = new Button(this);
+            customCommands.setText("Custom commands");
+            customCommands.setBackgroundTintList(android.content.res.ColorStateList.valueOf(0xff243646));
+            customCommands.setTextColor(0xfff0f5f8);
+            customCommands.setOnClickListener(v -> showCustomCommands());
+            commands.addView(customCommands);
             transcribe.setOnCheckedChangeListener((button, checked) -> {
                 prefs.edit().putBoolean(TRANSCRIBE_COMMAND, checked).apply();
                 modeHint.setText(commandModeHint(checked));
@@ -1165,15 +1194,96 @@ public final class Listener extends Service {
             }
             button.setText("After Alexa: " + name);
         }
-        void chooseDestination(Button button) {
-            PackageManager packages = getPackageManager();
-            Intent launcher = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
-            Map<String, String> names = new HashMap<>();
-            for (ResolveInfo app : packages.queryIntentActivities(launcher, 0)) {
-                String target = app.activityInfo.packageName;
-                if (FALCON.equals(target) || HOME.equals(target)) continue;
-                names.put(target, packages.getApplicationLabel(app.activityInfo.applicationInfo).toString());
+        void showCustomCommands() {
+            SharedPreferences prefs = getSharedPreferences("state", 0);
+            Map<String, String> apps = launcherApps(this);
+            SortedSet<String> phrases = new TreeSet<>();
+            phrases.add("calendar");
+            for (String key : prefs.getAll().keySet()) {
+                if (key.startsWith(CUSTOM_COMMAND)) phrases.add(key.substring(CUSTOM_COMMAND.length()));
             }
+            List<String> entries = new ArrayList<>(phrases);
+            String[] labels = new String[entries.size()];
+            for (int i = 0; i < entries.size(); i++) {
+                String phrase = entries.get(i);
+                String target = prefs.getString(CUSTOM_COMMAND + phrase, null);
+                labels[i] = phrase + " → " + (target == null ? "PortalHub" : apps.getOrDefault(target, target));
+            }
+            showCommandDialog(new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+                    .setTitle("Custom commands")
+                    .setItems(labels, (dialog, which) -> editCustomCommand(entries.get(which)))
+                    .setPositiveButton("Add command", (dialog, which) -> editCustomCommand(null))
+                    .setNegativeButton(android.R.string.cancel, null));
+        }
+
+        private AlertDialog showCommandDialog(AlertDialog.Builder builder) {
+            AlertDialog dialog = builder.show();
+            GradientDrawable background = new GradientDrawable();
+            background.setColor(0xff101923);
+            background.setCornerRadius(24 * getResources().getDisplayMetrics().density);
+            dialog.getWindow().setBackgroundDrawable(background);
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setTextColor(0xff80d4c5);
+            dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setTextColor(0xffd5e0e8);
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setTextColor(0xffd5e0e8);
+            return dialog;
+        }
+
+        void editCustomCommand(String existing) {
+            SharedPreferences prefs = getSharedPreferences("state", 0);
+            AlertDialog.Builder builder = new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert);
+            if (existing != null) {
+                builder.setTitle(existing)
+                        .setPositiveButton("Choose app", (dialog, which) -> chooseCommandApp(existing))
+                        .setNeutralButton(existing.equals("calendar") ? "Reset" : "Remove", (dialog, which) -> {
+                            prefs.edit().remove(CUSTOM_COMMAND + existing).apply();
+                            showCustomCommands();
+                        });
+            } else {
+                EditText input = new EditText(builder.getContext());
+                input.setSingleLine(true);
+                input.setHint("Spoken phrase");
+                builder.setTitle("Add command").setView(input)
+                        .setPositiveButton("Choose app", null);
+                AlertDialog dialog = showCommandDialog(builder.setNegativeButton(android.R.string.cancel, null));
+                dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+                    String phrase = commandPhrase(input.getText().toString());
+                    if (phrase.isEmpty() || phrase.equals("nevermind") || phrase.equals("never mind")
+                            || phrase.equals("calendar") || prefs.contains(CUSTOM_COMMAND + phrase)) {
+                        input.setError("Enter a new phrase that isn't reserved or already in use");
+                        return;
+                    }
+                    dialog.dismiss();
+                    chooseCommandApp(phrase);
+                });
+                return;
+            }
+            showCommandDialog(builder.setNegativeButton(android.R.string.cancel, null));
+        }
+
+        void chooseCommandApp(String phrase) {
+            Map<String, String> apps = launcherApps(this);
+            List<String> targets = new ArrayList<>(apps.keySet());
+            targets.sort(Comparator.<String, String>comparing(apps::get, String.CASE_INSENSITIVE_ORDER)
+                    .thenComparing(Comparator.naturalOrder()));
+            String[] labels = new String[targets.size()];
+            for (int i = 0; i < targets.size(); i++) {
+                String target = targets.get(i);
+                labels[i] = apps.get(target) + "\n" + target;
+            }
+            showCommandDialog(new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+                    .setTitle("Open app for “" + phrase + "”")
+                    .setItems(labels, (dialog, which) -> {
+                        getSharedPreferences("state", 0).edit()
+                                .putString(CUSTOM_COMMAND + phrase, targets.get(which)).apply();
+                        showCustomCommands();
+                    })
+                    .setNegativeButton(android.R.string.cancel, null));
+        }
+
+        void chooseDestination(Button button) {
+            Map<String, String> names = launcherApps(this);
+            names.remove(FALCON);
+            names.remove(HOME);
             List<String> targets = new ArrayList<>(names.keySet());
             targets.sort(Comparator.<String, String>comparing(names::get, String.CASE_INSENSITIVE_ORDER)
                     .thenComparing(Comparator.naturalOrder()));
@@ -1664,7 +1774,7 @@ public final class Listener extends Service {
             startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
             return true;
         } catch (ActivityNotFoundException | SecurityException e) {
-            Log.w(TAG, "Post-Alexa app unavailable", e);
+            Log.w(TAG, "Destination app unavailable", e);
             return false;
         }
     }
@@ -1697,31 +1807,59 @@ public final class Listener extends Service {
         if (!running || !waiting) return;
         WakeEvent event = detected;
         if (benchmark != null || (event != null && event.cancelled)) { finishTurn(); return; }
+        String phrase = commandPhrase(request);
+        if (phrase.equals("nevermind") || phrase.equals("never mind")) {
+            finishTurn();
+            return;
+        }
+        String target = getSharedPreferences("state", MODE_PRIVATE).getString(CUSTOM_COMMAND + phrase, null);
+        boolean local = target != null || phrase.equals("calendar");
+        if (local && target == null) {
+            target = launcherApps(this).entrySet().stream()
+                    .filter(app -> app.getValue().replaceAll("\\s+", "").equalsIgnoreCase("PortalHub"))
+                    .map(Map.Entry::getKey).sorted().findFirst().orElse(null);
+        }
+        Intent destination = target == null ? null : getPackageManager().getLaunchIntentForPackage(target);
+        if (local && destination == null) {
+            Log.w(TAG, "Custom command app unavailable");
+            finishTurn();
+            return;
+        }
+        if (!local) show("Alexa");
         pendingRequest = request;
         if (screenReady()) {
-            launchAlexa(450);
+            if (local) openCommandApp(destination);
+            else launchAlexa(450);
             return;
         }
         screenWake = getSystemService(PowerManager.class).newWakeLock(
                 PowerManager.SCREEN_BRIGHT_WAKE_LOCK | PowerManager.ACQUIRE_CAUSES_WAKEUP,
-                getPackageName() + ":AlexaHandoff");
+                getPackageName() + ":CommandHandoff");
         screenWake.setReferenceCounted(false);
         screenWake.acquire(5000);
-        awaitScreen(SystemClock.uptimeMillis() + 4000);
+        awaitScreen(SystemClock.uptimeMillis() + 4000, destination);
     }
 
-    void awaitScreen(long deadline) {
+    void openCommandApp(Intent destination) {
+        if (!running || !waiting) return;
+        launchDestination(destination);
+        finishTurn();
+    }
+
+    void awaitScreen(long deadline, Intent destination) {
         if (!running || !waiting || screenWake == null) return;
         if (screenReady()) {
             // Immortal opens its photo frame just after screen-on. Let it settle
             // before launching Falcon, keeping the same 900 ms typed handoff delay.
-            if (pendingRequest != null && !pendingRequest.isEmpty())
+            if (destination != null)
+                main.postDelayed(() -> openCommandApp(destination), 450);
+            else if (pendingRequest != null && !pendingRequest.isEmpty())
                 main.postDelayed(() -> launchAlexa(450), 450);
             else launchAlexa(900);
         } else if (SystemClock.uptimeMillis() < deadline) {
-            main.postDelayed(() -> awaitScreen(deadline), 100);
+            main.postDelayed(() -> awaitScreen(deadline, destination), 100);
         } else {
-            Log.w(TAG, "Display did not wake for Alexa");
+            Log.w(TAG, "Display did not wake for command");
             finishTurn();
         }
     }
@@ -1853,7 +1991,7 @@ public final class Listener extends Service {
                 }
                 continue;
             }
-            detected = new WakeEvent(this, features);
+            detected = new WakeEvent(this, features, "Vosk");
             // Keep words spoken during detection latency, not the wake phrase or earlier speech.
             long tail = wakeSamples - Math.round(wake.optDouble("end", -1) * 16000);
             if (tail < 0 || tail > buffered) {
@@ -1909,7 +2047,6 @@ public final class Listener extends Service {
                 catch (RuntimeException | JSONException e) { Log.w(TAG,"Retrying input: " + e.getClass().getSimpleName()); }
                 reset(decoder);
                 if (running && request != null && benchmark == null) {
-                    show("Alexa");
                     waiting=true;
                     String capturedRequest = request;
                     main.post(() -> handoff(capturedRequest));
@@ -2027,8 +2164,8 @@ public final class Listener extends Service {
                     float[][] match = matcher.feed(samples, count, voice.floor);
                     if (match != null) {
                         tail = Math.min(buffered, matcher.tail);
-                        detected = new WakeEvent(this, match);
-                        Diagnostics.accepted = "Personal · " + tail / 16 + " ms buffered";
+                        detected = new WakeEvent(this, match, "Profile: " + matcher.matchedProfile);
+                        Diagnostics.accepted = detected.sample.source + " · " + tail / 16 + " ms buffered";
                         Diagnostics.acceptedCount++;
                         Diagnostics.speechDelay = -1;
                         Log.i(TAG, "Wake accepted: personal, bufferedMs=" + tail / 16);

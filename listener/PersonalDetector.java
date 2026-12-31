@@ -47,13 +47,14 @@ final class PersonalDetector {
     }
 
     final VoiceBank bank;
-    private final List<Track[]> groups = new ArrayList<>();
+    private final Map<String, Track[]> groups = new LinkedHashMap<>();
     private final SpeechLab.Keyword chunk = new SpeechLab.Keyword();
     private final float[][] history = new float[110][SpeechLab.Keyword.BANDS];
     private final boolean[] active = new boolean[history.length];
     private int cursor, pending, length, delay, cooldown;
     private double best = LIMIT;
     int tail;
+    String matchedProfile;
 
     PersonalDetector(VoiceBank bank, int only) {
         this.bank = bank;
@@ -62,7 +63,7 @@ final class PersonalDetector {
             if (!p.ready() || (only >= 0 && only != i)) continue;
             Track[] group = new Track[p.examples.positive.size()];
             for (int j = 0; j < group.length; j++) group[j] = new Track(p.examples.positive.get(j));
-            groups.add(group);
+            groups.put(p.name, group);
         }
     }
 
@@ -77,10 +78,10 @@ final class PersonalDetector {
             cursor = (cursor + 1) % history.length;
             if (cooldown > 0) cooldown--;
             if (pending > 0) delay++;
-            for (Track[] group : groups) {
+            for (Map.Entry<String, Track[]> group : groups.entrySet()) {
                 double first = 1, second = 1;
                 int span = 0;
-                for (Track track : group) {
+                for (Track track : group.getValue()) {
                     double score = track.advance(frame);
                     if (score < first) {
                         second = first;
@@ -94,6 +95,7 @@ final class PersonalDetector {
                     if (active[(cursor + history.length - i) % history.length]) loud++;
                 if (loud < span / 2) continue;
                 best = second;
+                matchedProfile = group.getKey();
                 length = span;
                 delay = 0;
                 if (pending == 0) pending = 6;

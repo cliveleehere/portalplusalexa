@@ -14,6 +14,15 @@ Turn off **Also wake on "Alexa" alone** to require **Hey Alexa**. Both wake phra
 - **Command grace period** sets how long to wait after the recognizer finalizes a segment. Choose 0.0–3.0 seconds in 0.1-second steps (default 0.9). A longer grace period accommodates pauses but delays sending; 0.0 removes the fixed grace period. The setting is saved and disabled when transcription is off. Diagnostic logs report wake candidate confidence, timing, stop reasons and text-entry failures, not spoken words or audio.
 - **Wake sound volume** controls the Soft Spring cue (default 75%). Release the slider to preview it. Set it to 0% to mute the cue without changing system volume. Both the slider and the wait setting are disabled when transcription is off.
 
+## Custom voice commands
+
+With **Transcribe full command** enabled, say the wake word followed by:
+
+- **Nevermind** (or **never mind**): dismiss the command without opening an app or sending it to Alexa.
+- **Calendar**: open the installed app named **PortalHub** (also matches **Portal Hub**). If its launcher name differs, select it manually.
+
+Under **Command capture → Custom commands**, choose **Add command**, enter the full spoken phrase, and select an installed app. Tap an existing command to change its app or remove it; **Calendar** can be reset to PortalHub. Matching ignores case and extra whitespace but requires the whole phrase. Commands without a match still go to Alexa. If a matched app is unavailable, the command stays local.
+
 ## Wake sensitivity and diagnostics
 
 **Wake sensitivity** controls the Vosk branch in Standard and Combined. It is disabled in Personal. Normal (75%) preserves the original setting. Try Sensitive (65%) or Very sensitive (55%) for missed wakes, or Conservative (85%) for fewer false activations. The choice is saved immediately and does not change the requirement for “Hey” if short wakes are off.
@@ -44,6 +53,8 @@ Personal and Combined require at least two recordings in one enabled profile and
 **Across the room?** Open Portal Listener, check the last wake time below the listening button, and tap **Mark last wake as false**. This saves the same negative example as holding the mic, without cancelling a request. The app keeps only the fingerprint and time of the latest accepted wake in memory until another wake replaces it, training is cleared, or the app process ends. Benchmarks and rejected candidates do not replace it. A wake can only be marked once; **Undo last false wake** makes it available again if it is still the latest.
 
 **Tap the visible mic** to cancel a pending request without learning. **Hold it** to cancel and save the detected wake sound as a negative example. These gestures use the main-screen accessibility badge; a request already sent to Falcon cannot be recalled, especially with transcription off. If wake timing is missing or too short, the app cannot save feedback. Check the confirmation message.
+
+The **Last wake** line also shows the detector that accepted that wake: **Vosk** or **Profile: <name>**. In Combined mode it shows the branch that triggered the wake, not both branches.
 
 Only acoustic features of explicit examples are saved in private app preferences, not PCM recordings or transcripts. Treat voice fingerprints as personal data. Up to eight named profiles with 20 examples each and 20 shared false wakes survive restarts. Use **Undo last voice example**, **Undo last false wake**, or **Clear training data** to manage them. Clearing resets the detector to Standard.
 
