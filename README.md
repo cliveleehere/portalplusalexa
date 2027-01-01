@@ -21,6 +21,12 @@ Say **Alexa** or **Hey Alexa**. The mic badge appears after wake detection: mint
 
 [Train wake word](listener/README.md#train-wake-word-and-report-false-wakes) saves local acoustic examples. Start with five recordings of “Alexa” per named profile. Choose Standard for Vosk alone (default), Personal for independent profile matching, or Combined for both. Tap the mic to cancel a pending request, or hold to report a false wake. If the mic has disappeared, check the timestamp and tap **Mark last wake as false** on the main screen.
 
+### False wake filters
+
+**Personal** and **Combined** can block sounds similar to previous false wakes. **Standard** saves reports but does not use them. All profiles share up to 100 filters, separate from the 20 voice examples per profile. Near-duplicate reports do not use another slot.
+
+Open [Listening & feedback → Manage false wakes](listener/README.md#manage-false-wakes) to see which filter blocked a wake most recently. If Listener starts missing your wake word, turn off **Use false wake filters** to compare without losing data. You can delete one filter, undo the newest report, or clear all filters without affecting voice profiles.
+
 ## Speech and playback
 
 - **Steady background noise:** Under [Speech and noise](listener/README.md#speech-and-noise), **Software noise suppression** filters microphone audio locally for wake detection and transcription. Start with **Medium** (default). Try **High** for persistent fan noise, or **Low** or **Off** if Listener misses quiet words.

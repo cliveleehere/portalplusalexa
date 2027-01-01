@@ -193,6 +193,34 @@ public final class Listener extends Service {
     static final int STANDARD = 0, PERSONAL = 1, COMBINED = 2;
     static final String[] DETECTORS = {"Standard · Vosk", "Personal", "Combined"};
     static volatile VoiceBank bank;
+    static final String USE_FILTERS = "use_false_filters", LAST_BLOCK = "filter_block_time_";
+    private WakeProfile.MatchOrder matchOrder;
+
+    private static long[] blockTimes(SharedPreferences prefs, WakeProfile filters) {
+        long[] times = new long[filters.added.size()];
+        for (int i = 0; i < times.length; i++)
+            times[i] = prefs.getLong(LAST_BLOCK + filters.added.get(i), 0);
+        return times;
+    }
+
+    private boolean blockedByFilter(float[][] sample, boolean testing) {
+        SharedPreferences prefs = getSharedPreferences("state", MODE_PRIVATE);
+        if (!prefs.getBoolean(USE_FILTERS, true)) return false;
+        WakeProfile filters = bank.feedback;
+        if (matchOrder == null || matchOrder.filters != filters)
+            matchOrder = new WakeProfile.MatchOrder(filters, blockTimes(prefs, filters));
+        long id = matchOrder.match(sample, !testing);
+        if (id == 0 || filters != bank.feedback) return false;
+        if (!testing) {
+            long time = System.currentTimeMillis();
+            main.post(() -> {
+                if (!bank.feedback.added.contains(id)) return;
+                prefs.edit().putLong(LAST_BLOCK + id, time).apply();
+                if (visibleControls != null) visibleControls.refreshFilters();
+            });
+        }
+        return true;
+    }
 
     static int detector(SharedPreferences prefs) {
         int mode = prefs.getInt(MODE, STANDARD);
@@ -216,7 +244,7 @@ public final class Listener extends Service {
             if (features == null) return "Wake audio too short, quiet or outside the buffer to train";
             // add/undo retain the same feature arrays for the lifetime of this process.
             if (p.negative.contains(features)) return "Marked as false";
-            if (p.negative.size() >= WakeProfile.LIMIT) return "Feedback full · undo an example first";
+            if (p.negative.size() >= WakeProfile.FILTER_LIMIT) return "Filters full · delete a false wake first";
             return null;
         }
     }
@@ -234,7 +262,17 @@ public final class Listener extends Service {
     static synchronized VoiceBank loadProfile(Context context) {
         if (bank == null) {
             try {
-                bank = VoiceBank.decode(context.getSharedPreferences("state", 0).getString(PROFILE, ""));
+                SharedPreferences prefs = context.getSharedPreferences("state", 0);
+                bank = VoiceBank.decode(prefs.getString(PROFILE, ""));
+                // Older installs retained just the most recent live block.
+                long id = prefs.getLong("last_filter_id", 0);
+                if (id != 0) {
+                    SharedPreferences.Editor migration = prefs.edit()
+                            .remove("last_filter_id").remove("last_filter_time");
+                    if (bank.feedback.added.contains(id))
+                        migration.putLong(LAST_BLOCK + id, prefs.getLong("last_filter_time", 0));
+                    migration.apply();
+                }
             } catch (IllegalArgumentException e) {
                 Log.w(TAG, "Invalid training data; using standard wake detection");
                 bank = new VoiceBank();
@@ -246,6 +284,9 @@ public final class Listener extends Service {
     static synchronized void saveProfile(Context context, VoiceBank updated) {
         SharedPreferences.Editor editor = context.getSharedPreferences("state", 0).edit();
         editor.putString(PROFILE, updated.encode());
+        if (bank.feedback != updated.feedback)
+            for (long id : bank.feedback.added)
+                if (!updated.feedback.added.contains(id)) editor.remove(LAST_BLOCK + id);
         if (!updated.ready()) editor.putInt(MODE, STANDARD);
         editor.apply();
         bank = updated;
@@ -258,8 +299,9 @@ public final class Listener extends Service {
         WakeProfile previous = loadProfile(context).feedback;
         String problem = sample.unavailable(previous);
         if (problem != null) return problem;
+        if (previous.isDuplicate(sample.features)) return "A nearly identical filter is already saved";
         saveProfile(context, bank.feedback(previous.add(sample.features, true)));
-        return "False wake saved · undo in Train wake word";
+        return "False wake saved · see Manage false wakes";
     }
 
     static void bindFeedback(View view) {
@@ -378,7 +420,7 @@ public final class Listener extends Service {
                 frames = voiced = trialSize = 0;
                 combinedHit = -1;
                 matcher = mode == TRAIN || !bank.ready() || !prefs.getBoolean(ALLOW_SHORT_WAKE, true)
-                        ? null : new PersonalDetector(bank, selected);
+                        ? null : new PersonalDetector(bank, selected, sample -> owner.blockedByFilter(sample, true));
                 voskHit = personalHit = -1;
                 personalCpu = voskCpu = 0;
                 floor = noiseFloor;
@@ -661,24 +703,20 @@ public final class Listener extends Service {
             });
             TextView report = label(this, "", 16);
             box.addView(report);
-            Button undoVoice = new Button(this), undoFeedback = new Button(this), reset = new Button(this);
+            Button undoVoice = new Button(this), reset = new Button(this);
             undoVoice.setText("Undo last voice example");
-            undoFeedback.setText("Undo last false wake · shared");
-            reset.setText("Clear training data");
+            reset.setText("Clear this profile’s voice examples");
             undoVoice.setOnClickListener(v -> saveProfile(this, bank.examples(selectedPerson,
                     bank.people.get(selectedPerson).examples.undo(false))));
-            undoFeedback.setOnClickListener(v -> saveProfile(this, bank.feedback(bank.feedback.undo(true))));
             reset.setOnClickListener(v -> profileDialog()
-                    .setMessage("Delete all profiles, voice examples and false-wake feedback?")
+                    .setMessage("Clear voice examples for " + bank.people.get(selectedPerson).name
+                            + "? Other profiles and shared false wakes will be kept.")
                     .setNegativeButton("Cancel", null)
                     .setPositiveButton("Delete", (d, which) -> {
-                        lastWake = null;
-                        selectedPerson = 0;
-                        saveProfile(this, new VoiceBank());
-                        session.message = "Training cleared";
+                        saveProfile(this, bank.examples(selectedPerson, new WakeProfile()));
+                        session.message = "Voice examples cleared";
                     }).show());
             box.addView(undoVoice);
-            box.addView(undoFeedback);
             box.addView(reset);
             ScrollView scroll = new ScrollView(this);
             scroll.addView(box);
@@ -695,14 +733,12 @@ public final class Listener extends Service {
                     select.setEnabled(!busy);
                     for (Button tool : tools) tool.setEnabled(!busy);
                     add.setEnabled(!busy && bank.people.size() < VoiceBank.LIMIT);
-                    counts.setText("Voice examples: " + n + " / " + WakeProfile.LIMIT
-                            + "    ·    Shared false wakes: " + bank.feedback.negative.size() + " / " + WakeProfile.LIMIT);
+                    counts.setText("Voice examples: " + n + " / " + WakeProfile.LIMIT);
                     prompt.setText(!enabled(Controls.this) ? "Start listening to record examples"
                             : !available ? "Waiting for microphone…" : session.message);
                     record.setEnabled(!busy && available && n < WakeProfile.LIMIT);
                     undoVoice.setEnabled(!busy && n > 0);
-                    undoFeedback.setEnabled(!busy && !bank.feedback.negative.isEmpty());
-                    reset.setEnabled(!busy);
+                    reset.setEnabled(!busy && n > 0);
                     report.setText((!p.enabled ? "Profile disabled" : n < 2 ? "Need " + (2-n) + " more to match"
                             : "Profile ready") + " · Current detector: " + DETECTORS[detector(prefs)]
                             + "\nSelect your detector under Wake detection. Profiles do not verify identity.");
@@ -886,12 +922,105 @@ public final class Listener extends Service {
             preview.release();
             super.onDestroy();
         }
-        Button toggle, report;
+        Button toggle, report, manageFilters;
+        private Runnable renderFilters;
+
+        void refreshFilters() {
+            manageFilters.setText("Manage false wakes · " + bank.feedback.negative.size()
+                    + "/" + WakeProfile.FILTER_LIMIT);
+            if (renderFilters != null) renderFilters.run();
+        }
+
+        private String filterDate(long time) {
+            return time < 0 ? "Saved before timestamps"
+                    : android.text.format.DateFormat.format("MMM d, yyyy · HH:mm:ss", time).toString();
+        }
+
+        private void showFilters(SharedPreferences prefs) {
+            LinearLayout box = new LinearLayout(this);
+            box.setOrientation(LinearLayout.VERTICAL);
+            box.setPadding(dp(20), dp(8), dp(20), dp(12));
+            box.addView(setting(prefs, USE_FILTERS, "Use false wake filters", true));
+            box.addView(label(this, "Shared across all profiles. Personal and Combined use these filters. "
+                    + "Standard saves reports but never blocks wakes with them.", 16));
+            TextView count = label(this, "", 18);
+            box.addView(count);
+            ProgressBar capacity = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+            capacity.setMax(WakeProfile.FILTER_LIMIT);
+            box.addView(capacity);
+            Button undo = new Button(this), clear = new Button(this);
+            undo.setText("Undo last false wake");
+            clear.setText("Clear all false wakes");
+            box.addView(undo);
+            box.addView(clear);
+            LinearLayout rows = new LinearLayout(this);
+            rows.setOrientation(LinearLayout.VERTICAL);
+            box.addView(rows);
+            ScrollView scroll = new ScrollView(this);
+            scroll.addView(box);
+            renderFilters = new Runnable() {
+                WakeProfile displayed;
+                long[] displayedTimes;
+                @Override public void run() {
+                    WakeProfile filters = bank.feedback;
+                    int n = filters.added.size();
+                    long[] times = blockTimes(prefs, filters);
+                    if (filters == displayed && Arrays.equals(displayedTimes, times)) return;
+                    displayed = filters;
+                    displayedTimes = times;
+                    List<Integer> order = WakeProfile.byLastBlock(times);
+                    int last = n > 0 && times[order.get(0)] > 0 ? order.get(0) : -1;
+                    count.setText(n + " / " + WakeProfile.FILTER_LIMIT + " saved"
+                            + (n == 0 ? "" : "\nNewest: " + filterDate(filters.added.get(n-1)))
+                            + (last < 0 ? "\nNo recorded blocks" : "\nSorted by last block · most recent first"));
+                    capacity.setProgress(n);
+                    undo.setEnabled(n > 0);
+                    clear.setEnabled(n > 0);
+                    undo.setOnClickListener(v -> saveProfile(Controls.this, bank.feedback(filters.undo(true))));
+                    clear.setOnClickListener(v -> profileDialog().setTitle("Clear " + n + " false wake filters?")
+                            .setMessage("Voice profiles and wake sensitivity will be kept.")
+                            .setNegativeButton("Cancel", null)
+                            .setPositiveButton("Clear filters", (d, which) -> {
+                                if (bank.feedback == filters) saveProfile(Controls.this, bank.feedback(new WakeProfile()));
+                                else Toast.makeText(Controls.this, "Filters changed · try again", Toast.LENGTH_SHORT).show();
+                            }).show());
+                    rows.removeAllViews();
+                    for (int index : order) {
+                        long id = filters.added.get(index);
+                        String name = id < 0 ? "Legacy filter #" + (-id) : "Filter #" + (index + 1);
+                        String detail = name + " · " + filters.negative.get(index).length * 20
+                                + " ms\n" + (id < 0 ? filterDate(id) : "Added: " + filterDate(id))
+                                + "\n" + (times[index] == 0 ? "No recorded block"
+                                : (index == last ? "Most recent block: " : "Last block: ") + filterDate(times[index]));
+                        LinearLayout row = new LinearLayout(Controls.this);
+                        row.setGravity(Gravity.CENTER_VERTICAL);
+                        row.setPadding(dp(8), dp(10), dp(8), dp(10));
+                        if (index == last) row.setBackgroundColor(0xff154c45);
+                        row.addView(label(Controls.this, detail, 16), new LinearLayout.LayoutParams(0, -2, 1));
+                        Button delete = new Button(Controls.this);
+                        delete.setText("Delete");
+                        delete.setContentDescription("Delete " + name);
+                        delete.setOnClickListener(v -> profileDialog().setTitle("Delete " + name + "?")
+                                .setMessage(filterDate(id) + "\nOnly this shared filter will be removed.")
+                                .setNegativeButton("Cancel", null)
+                                .setPositiveButton("Delete", (d, which) ->
+                                        saveProfile(Controls.this, bank.feedback(bank.feedback.removeFilter(id)))).show());
+                        row.addView(delete);
+                        rows.addView(row);
+                    }
+                }
+            };
+            refreshFilters();
+            AlertDialog dialog = profileDialog().setTitle("False wake filters").setView(scroll)
+                    .setPositiveButton("Done", null).show();
+            dialog.setOnDismissListener(d -> renderFilters = null);
+        }
         TextView lastWakeLabel;
 
         void refreshLastWake() {
             LastWake sample = lastWake;
-            String reason = sample == null ? "Waiting for the first wake since app start or training reset" : sample.unavailable(loadProfile(this).feedback);
+            refreshFilters();
+            String reason = sample == null ? "Waiting for the first wake since app start" : sample.unavailable(loadProfile(this).feedback);
             String time = sample == null ? "" : "Last wake: " +
                     android.text.format.DateFormat.format("MMM d, HH:mm:ss", sample.time)
                     + " · " + sample.source;
@@ -985,6 +1114,9 @@ public final class Listener extends Service {
             report = new Button(this);
             report.setText("Mark last wake as false");
             listening.addView(report);
+            manageFilters = new Button(this);
+            manageFilters.setOnClickListener(v -> showFilters(getSharedPreferences("state", MODE_PRIVATE)));
+            listening.addView(manageFilters);
             listening.addView(label(this,
                     "False-wake reports help block similar sounds in Personal and Combined modes only. Standard mode saves reports but doesn't use them.", 16));
             SharedPreferences prefs = getSharedPreferences("state", MODE_PRIVATE);
@@ -2008,7 +2140,7 @@ public final class Listener extends Service {
             if (rejection == null) {
                 features = WakeProfile.fingerprint(recent, buffered, wakeSamples,
                         wake.optDouble("start", -1), wake.optDouble("end", -1));
-                boolean blocked = mode == COMBINED && bank.feedback.rejects(features);
+                boolean blocked = mode == COMBINED && blockedByFilter(features, testing);
                 if (testing) {
                     combinedVoskHit = !blocked;
                     return 0;
@@ -2185,7 +2317,8 @@ public final class Listener extends Service {
                     lastMode = mode;
                     buffered = 0;
                 }
-                if (buffered == 0) matcher = mode == STANDARD ? null : new PersonalDetector(bank, -1);
+                if (buffered == 0) matcher = mode == STANDARD ? null
+                        : new PersonalDetector(bank, -1, sample -> blockedByFilter(sample, false));
                 // Keep the audio from before detection so fast command words aren't lost.
                 int retained = Math.min(buffered, recent.length - count);
                 System.arraycopy(recent, buffered - retained, recent, 0, retained);

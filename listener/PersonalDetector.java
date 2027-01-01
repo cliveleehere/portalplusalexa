@@ -56,7 +56,14 @@ final class PersonalDetector {
     int tail;
     String matchedProfile;
 
+    private final java.util.function.Predicate<float[][]> blocked;
+
     PersonalDetector(VoiceBank bank, int only) {
+        this(bank, only, bank.feedback::rejects);
+    }
+
+    PersonalDetector(VoiceBank bank, int only, java.util.function.Predicate<float[][]> blocked) {
+        this.blocked = blocked;
         this.bank = bank;
         for (int i = 0; i < bank.people.size(); i++) {
             VoiceBank.Person p = bank.people.get(i);
@@ -106,7 +113,7 @@ final class PersonalDetector {
                 for (int i = 0; i < length; i++)
                     sample[i] = history[(cursor + history.length - delay - length + i) % history.length].clone();
                 best = LIMIT;
-                if (bank.feedback.rejects(sample)) {
+                if (blocked.test(sample)) {
                     cooldown = 20;
                     continue;
                 }

@@ -53,13 +53,38 @@ Choose **Detector** under **Wake detection**:
 
 Personal and Combined require at least two recordings in one enabled profile and **Also wake on "Alexa" alone**. Requiring “Hey” switches back to Standard because the saved examples contain “Alexa” only. Removing the last eligible profile also restores Standard. Re-select your preferred detector after restoring eligibility.
 
-**Across the room?** Open Portal Listener, check the last wake time below the listening button, and tap **Mark last wake as false**. This saves the same negative example as holding the mic, without cancelling a request. The app keeps only the fingerprint and time of the latest accepted wake in memory until another wake replaces it, training is cleared, or the app process ends. Benchmarks and rejected candidates do not replace it. A wake can only be marked once; **Undo last false wake** makes it available again if it is still the latest.
+**Across the room?** Open Portal Listener, check the last wake time below the listening button, and tap **Mark last wake as false**. This saves the same negative example as holding the mic, without cancelling a request. The app keeps only the fingerprint and time of the latest accepted wake in memory until another wake replaces it or the app process ends. Benchmarks and rejected candidates do not replace it. A wake can only be marked once; **Undo last false wake** makes it available again if it is still the latest.
 
 **Tap the visible mic** to cancel a pending request without learning. **Hold it** to cancel and save the detected wake sound as a negative example. These gestures use the main-screen accessibility badge; a request already sent to Falcon cannot be recalled, especially with transcription off. If wake timing is missing or too short, the app cannot save feedback. Check the confirmation message.
 
 The **Last wake** line also shows the detector that accepted that wake: **Vosk** or **Profile: <name>**. In Combined mode it shows the branch that triggered the wake, not both branches.
 
-Only acoustic features of explicit examples are saved in private app preferences, not PCM recordings or transcripts. Treat voice fingerprints as personal data. Up to eight named profiles with 20 examples each and 20 shared false wakes survive restarts. Use **Undo last voice example**, **Undo last false wake**, or **Clear training data** to manage them. Clearing resets the detector to Standard.
+**Train wake word** manages up to eight named profiles with 20 voice examples each. **Undo last voice example** and **Clear this profile’s voice examples** affect only the selected profile. Neither removes shared filters.
+
+## Manage false wakes
+
+Open **Listening & feedback → Manage false wakes** to see up to 100 filters shared by all profiles. The highlighted filter blocked a live wake candidate most recently. Other filters follow in order of last block, then filters with no recorded block appear newest saved first.
+
+Each entry shows the sample duration, when it was saved and its last recorded block. Legacy filters without a creation date keep their original order relative to one another until they block a wake. Upgrades preserve the last block recorded by the previous version but cannot reconstruct earlier activity.
+
+- **Delete** removes one filter after confirmation. **Undo last false wake** removes the newest saved filter, not necessarily the one highlighted.
+- **Clear all false wakes** preserves profiles and sensitivity. Turn **Use false wake filters** off to bypass filtering without deleting anything. Standard mode never uses these filters.
+- Listener skips near-duplicate reports. No filters expire or get replaced automatically. At capacity, remove a filter before reporting another wake.
+
+Listener stores acoustic features and timing metadata in private preferences, not recordings or transcripts. Treat voice fingerprints as personal data.
+
+### How filter matching works
+
+Listener checks filters only after a detector finds a wake candidate. It skips incompatible durations and tries recently triggered filters first. During dynamic time warping (DTW), it stops comparing a filter once the remaining frames cannot bring the score below the rejection threshold. If several filters match, only the first gets credit. Tests, training and duplicate checks do not update priority or block times.
+
+Synthetic tests on a first-generation Portal+ measured these median times for one 40-frame candidate against 100 filters:
+
+| Scenario | Reference scan | Optimized scan |
+| --- | ---: | ---: |
+| No match, equal durations | 7.88 ms | 1.77 ms |
+| No match, mixed durations | 2.58 ms | 0.60 ms |
+
+A repeated match at the front of the optimized list took 0.081 ms. These timings measure filter checks, not total wake latency. The optimized matcher returned the same filter ID or no-match result as the reference in 1,000 randomized comparisons.
 
 ## Compare wake detectors
 
@@ -78,8 +103,10 @@ Filter for **Benchmark** to see trial labels, hit times, activity duration, thre
 For synthetic checks from the listener directory with a JDK on PATH:
 
     javac -encoding UTF-8 -d "$env:TEMP" SpeechLab.java WakeProfile.java VoiceBank.java PersonalDetector.java tests/SpeechLabTest.java tests/WakeProfileTest.java
-    java -cp "$env:TEMP" local.portal.listener.WakeProfileTest
     java -cp "$env:TEMP" local.portal.listener.SpeechLabTest
+    java -cp "$env:TEMP" local.portal.listener.WakeProfileTest
+
+Append `bench` to the last command to include synthetic filter timings. Results reflect the machine running the test, not the connected Portal+.
 
 ## Microphone and display
 

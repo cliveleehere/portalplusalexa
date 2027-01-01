@@ -218,19 +218,33 @@ final class SpeechLab {
 
         boolean matches(float[][] ref) {
             if (ref == null || last < 0 || last - first + 1 < ref.length * .7) return false;
-            double[] prev = left, next = right;
+            best = Math.min(best, distance(frames, size, ref, left, right, Double.POSITIVE_INFINITY, 0));
+            return best <= LIMIT;
+        }
+
+        static double distance(float[][] frames, int size, float[][] ref, double[] prev, double[] next,
+                               double threshold, double maxDrop) {
             Arrays.fill(prev, 0);
+            int remaining = ref.length;
             for (float[] target : ref) {
                 next[0] = Double.POSITIVE_INFINITY;
+                double minimum = Double.POSITIVE_INFINITY;
                 for (int j = 1; j <= size; j++) {
                     double dot = 0;
                     for (int k = 0; k < BANDS; k++) dot += target[k] * frames[j-1][k];
                     next[j] = 1 - dot + Math.min(prev[j-1], .12 + Math.min(prev[j], next[j-1]));
+                    if (next[j] < minimum) minimum = next[j];
                 }
+                // Quantization can make 1-dot negative. When maxDrop <= the horizontal
+                // penalty, extra horizontal steps cannot further reduce a row minimum.
+                remaining--;
+                if (maxDrop <= .12 && minimum > threshold * ref.length + remaining * maxDrop + 1e-9)
+                    return Double.POSITIVE_INFINITY;
                 double[] tmp = prev; prev = next; next = tmp;
             }
-            for (int j = 1; j <= size; j++) best = Math.min(best, prev[j] / ref.length);
-            return best <= LIMIT;
+            double best = Double.POSITIVE_INFINITY;
+            for (int j = 1; j <= size; j++) best = Math.min(best, prev[j]);
+            return best / ref.length;
         }
     }
 

@@ -72,8 +72,8 @@ final class VoiceBank {
     static VoiceBank decode(String stored) {
         if (!stored.startsWith("2:")) {
             WakeProfile old = WakeProfile.decode(stored);
-            return new VoiceBank().examples(0, new WakeProfile(old.positive, Collections.emptyList()))
-                    .feedback(new WakeProfile(Collections.emptyList(), old.negative));
+            return new VoiceBank().examples(0, new WakeProfile(old.positive, Collections.emptyList(), Collections.emptyList()))
+                    .feedback(new WakeProfile(Collections.emptyList(), old.negative, old.added));
         }
         String[] fields = stored.split(":", -1);
         if (fields.length < 5 || (fields.length - 2) % 3 != 0) throw new IllegalArgumentException();
