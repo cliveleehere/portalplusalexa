@@ -6,6 +6,12 @@ import java.util.Locale;
 /** Audio-thread analysis for mono 16 kHz PCM. No file or network access. */
 final class SpeechLab {
     static final int BLOCK = 320; // 20 ms
+
+    // Provisional words replace, rather than append to, the previous partial result.
+    static String caption(String committed, String partial) {
+        if (committed.isEmpty()) return partial.replaceFirst("^(?:hey )?alexa(?: +|$)", "");
+        return partial.isEmpty() ? committed : committed + " " + partial;
+    }
     // Streaming spectral attenuation. Two half-overlapping sine windows reconstruct
     // unity gain; staging one frame adds 16 ms regardless of AudioRecord read size.
     static final class Suppressor {

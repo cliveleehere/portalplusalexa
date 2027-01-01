@@ -13,7 +13,12 @@ Say **Alexa** or **Hey Alexa**. The mic badge appears after wake detection: mint
 - **Transcribe full command on (default):** Enable **Portal Listener typed requests** in Android Accessibility. Say “Alexa, what’s the weather?” or pause after “Alexa” and listen for the Soft Spring cue. Listener transcribes locally and sends the command to Falcon. **If no command is recognized, Falcon stays closed** and listening resumes.
 - **Transcribe full command off:** The wake phrase opens Falcon immediately. Wait for Alexa’s own cue before speaking. Portal Listener does not play Soft Spring in this mode.
 
-**Wait after wake word** defaults to 3 seconds (adjustable from 1 to 8 seconds). The 10-second speaking window starts with the first recognized command words. **Command grace period** adds 0.0–3.0 seconds after a segment to catch continued speech (default 0.9 seconds). **Wake sound volume** defaults to 75%. Release the slider to preview the sound, or set it to 0% to mute it without changing system volume.
+Under **Command capture**, choose the setting that matches where you pause:
+
+- **Before your command:** Increase **Wait after wake word** if Listener stops while you’re thinking after “Alexa” (1.0–8.0 seconds, default 3.0). You can speak immediately. The separate 10-second command limit starts with your first recognized words.
+- **During your command:** Increase **Command grace period** if “turn on the lights … in the kitchen” gets cut off after “lights” (0.0–3.0 seconds, default 0.9). Shorten it for a faster response.
+
+**Wake sound volume** defaults to 75%. Release the slider to preview the sound, or set it to 0% to mute it without changing system volume.
 
 **Wake sensitivity** defaults to Normal (75%). Open [Listener diagnostics](listener/README.md#wake-sensitivity-and-diagnostics) to check mic levels, wake scores and command timing before changing sensitivity.
 
@@ -29,6 +34,7 @@ Open [Listening & feedback → Manage false wakes](listener/README.md#manage-fal
 
 ## Speech and playback
 
+- **Live transcription:** With full command transcription and **Portal Listener typed requests** enabled, a banner at the top of the screen shows what Listener hears. Tap it during capture to cancel. Under **Command capture → Live transcription**, preview the banner, change text size and final display time, or turn it off.
 - **Steady background noise:** Under [Speech and noise](listener/README.md#speech-and-noise), **Software noise suppression** filters microphone audio locally for wake detection and transcription. Start with **Medium** (default). Try **High** for persistent fan noise, or **Low** or **Off** if Listener misses quiet words.
 - **Music playing on the Portal+:** With transcription on, **Command capture → Playback volume while listening** lowers active media to **15%** of its current volume setting after the wake word is detected. Listener restores the volume when capture ends. Set **0%** to mute or **100%** to disable ducking. Ducking does not help Listener hear the initial wake word.
 - **Alexa waking Listener during a reply:** Enable **Speech and noise → Ignore speech playback during replies**. This can also prevent you from interrupting Alexa. It blocks wakes during detected speech playback rather than cancelling echo.

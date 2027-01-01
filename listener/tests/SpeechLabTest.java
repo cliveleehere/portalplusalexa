@@ -55,6 +55,11 @@ public class SpeechLabTest {
     }
 
     public static void main(String[] args) {
+        check(SpeechLab.caption("", "hey alexa turn").equals("turn"), "hide wake prefix");
+        check(SpeechLab.caption("", "alexa").isEmpty(), "wake only");
+        check(SpeechLab.caption("", "alexander").equals("alexander"), "whole words only");
+        check(SpeechLab.caption("turn on", "the light").equals("turn on the light"), "continued partial");
+        check(SpeechLab.caption("turn on", "").equals("turn on"), "partial retracted");
         suppression();
         SpeechLab.Voice voice = new SpeechLab.Voice();
         short[] quiet = new short[1600];

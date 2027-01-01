@@ -123,6 +123,15 @@ public final class Listener extends Service {
         return t;
     }
     static final String WAKE_VOLUME = "wake_volume";
+    static final String CAPTIONS = "live_captions", CAPTION_SIZE = "caption_size",
+            CAPTION_SECONDS = "caption_seconds";
+    static final String[] CAPTION_SIZES = {"Small", "Medium", "Large"};
+    static int captionSize(SharedPreferences prefs) {
+        return Math.max(0, Math.min(2, prefs.getInt(CAPTION_SIZE, 1)));
+    }
+    static int captionSeconds(SharedPreferences prefs) {
+        return Math.max(0, Math.min(5, prefs.getInt(CAPTION_SECONDS, 2)));
+    }
     static final int DEFAULT_WAKE_VOLUME = 75;
     static final String PLAYBACK_VOLUME = "playback_volume";
     static final int DEFAULT_PLAYBACK_VOLUME = 15;
@@ -316,6 +325,7 @@ public final class Listener extends Service {
                     WakeEvent pressed = currentWake;
                     if (pressed == null) return false;
                     pressed.cancelled = true;
+                    if (textInput != null) textInput.hideCaption();
                     // Keep this view attached through the long-press gesture.
                     badgeUntil = SystemClock.uptimeMillis() + ViewConfiguration.getLongPressTimeout() + 500;
                     if (!pressed.handedOff && pressed.service.waiting) pressed.service.finishTurn();
@@ -332,6 +342,7 @@ public final class Listener extends Service {
         WakeEvent wake = currentWake;
         if (wake == null) return;
         wake.cancelled = true;
+        if (textInput != null) textInput.hideCaption();
         if (!wake.handedOff && wake.service.waiting) wake.service.finishTurn();
         Context context = view.getContext();
         String message = wake.handedOff ? "Already handed off to Falcon" : "Wake cancelled";
@@ -365,6 +376,8 @@ public final class Listener extends Service {
             badgeColor = value;
             if (indicator != null) indicator.badge.invalidate();
             if (textInput != null && textInput.mic != null) textInput.mic.invalidate();
+            if (textInput != null && textInput.captionWake == currentWake && currentWake != null
+                    && textInput.caption != null) textInput.caption.setTextColor(value);
         });
     }
 
@@ -543,6 +556,51 @@ public final class Listener extends Service {
             option.setOnCheckedChangeListener((v, checked) ->
                     prefs.edit().putBoolean(key, checked).apply());
             return option;
+        }
+
+        private void showCaptions(SharedPreferences prefs, Button opener) {
+            LinearLayout box = new LinearLayout(this);
+            box.setOrientation(LinearLayout.VERTICAL);
+            box.setPadding(dp(24), dp(8), dp(24), dp(12));
+            Switch enabled = setting(prefs, CAPTIONS, "Show live transcription", true);
+            box.addView(enabled);
+            box.addView(label(this, "Words may change as you speak. Tap the live banner to cancel. "
+                    + "Requires Portal Listener typed requests in Accessibility.", 16));
+            Button size = new Button(this), duration = new Button(this), previewCaption = new Button(this);
+            box.addView(size);
+            box.addView(duration);
+            box.addView(previewCaption);
+            Runnable refresh = () -> {
+                boolean on = enabled.isChecked();
+                opener.setText("Live transcription: " + (on ? "On" : "Off"));
+                size.setText("Text size: " + CAPTION_SIZES[captionSize(prefs)]);
+                int seconds = captionSeconds(prefs);
+                duration.setText("Final text: " + (seconds == 0 ? "Hidden" : seconds + (seconds == 1 ? " second" : " seconds")));
+                size.setEnabled(on);
+                duration.setEnabled(on);
+                previewCaption.setEnabled(on);
+            };
+            enabled.setOnCheckedChangeListener((button, on) -> {
+                prefs.edit().putBoolean(CAPTIONS, on).apply();
+                if (!on && textInput != null) textInput.hideCaption();
+                refresh.run();
+            });
+            size.setOnClickListener(v -> profileDialog().setTitle("Text size")
+                    .setSingleChoiceItems(CAPTION_SIZES, captionSize(prefs), (dialog, value) -> {
+                        prefs.edit().putInt(CAPTION_SIZE, value).apply();
+                        refresh.run();
+                        dialog.dismiss();
+                    }).show());
+            duration.setOnClickListener(v -> chooseSeconds("Final text display (seconds)", CAPTION_SECONDS,
+                    0, 5, captionSeconds(prefs), refresh));
+            previewCaption.setText("Preview banner");
+            previewCaption.setOnClickListener(v -> {
+                if (textInput == null) Toast.makeText(this, "Enable Portal Listener typed requests in Accessibility",
+                        Toast.LENGTH_LONG).show();
+                else if (!capturingCommand) textInput.previewCaption(prefs);
+            });
+            refresh.run();
+            profileDialog().setTitle("Live transcription").setView(box).setPositiveButton("Done", null).show();
         }
 
         private void showAudioSettings(SharedPreferences prefs) {
@@ -1152,6 +1210,11 @@ public final class Listener extends Service {
             modeHint.setTextColor(0xffc2d3e1);
             modeHint.setPadding(0, 0, 0, dp(12));
             commands.addView(modeHint);
+            Button captions = new Button(this);
+            captions.setText("Live transcription: " + (prefs.getBoolean(CAPTIONS, true) ? "On" : "Off"));
+            captions.setEnabled(transcribe.isChecked());
+            captions.setOnClickListener(v -> showCaptions(prefs, captions));
+            commands.addView(captions);
             preview = new WakeSound(this);
             Runnable refreshCue = volumeSlider(commands, prefs, transcribe, "Wake sound volume",
                     WAKE_VOLUME, DEFAULT_WAKE_VOLUME);
@@ -1182,6 +1245,8 @@ public final class Listener extends Service {
             transcribe.setOnCheckedChangeListener((button, checked) -> {
                 prefs.edit().putBoolean(TRANSCRIBE_COMMAND, checked).apply();
                 modeHint.setText(commandModeHint(checked));
+                captions.setEnabled(checked);
+                if (!checked && textInput != null) textInput.hideCaption();
                 commandWait.setEnabled(checked);
                 grace.setEnabled(checked);
                 refreshCue.run();
@@ -1485,7 +1550,7 @@ public final class Listener extends Service {
             return (tenths / 10) + "." + (tenths % 10);
         }
         void chooseCommandWait(Button button) {
-            chooseSeconds("Wait for command (seconds)", COMMAND_WAIT, MIN_COMMAND_WAIT,
+            chooseSeconds("Wait after wake word (seconds)", COMMAND_WAIT, MIN_COMMAND_WAIT,
                     MAX_COMMAND_WAIT, commandWaitTenths(this), () -> updateCommandWait(button));
         }
         void updateNoResponseTimeout(Button button) {
@@ -1497,6 +1562,18 @@ public final class Listener extends Service {
         }
         void chooseSeconds(String title, String key, int min, int max, int current, Runnable refresh) {
             NumberPicker seconds = new NumberPicker(this);
+            String explanation = null;
+            if (COMMAND_WAIT.equals(key)) {
+                explanation = "How long Listener waits for your first words after “Alexa.” You can speak right away."
+                        + "\n\nIncrease this if you pause after “Alexa” and Listener stops before you start. "
+                        + "If it hears no command, it sends nothing."
+                        + "\n\nDefault: 3.0 seconds. The separate 10-second command limit starts with your first recognized words.";
+            } else if (COMMAND_GRACE.equals(key)) {
+                explanation = "Extra time to keep speaking after Listener thinks you’ve finished."
+                        + "\n\nFor “turn on the lights … in the kitchen,” increase this if Listener misses “in the kitchen.” "
+                        + "Shorten it for a quicker response."
+                        + "\n\nDefault: 0.9 seconds. At 0.0, there’s no fixed extra wait, but detected speech can still keep the mic open.";
+            }
             seconds.setMinValue(min);
             seconds.setMaxValue(max);
             if (COMMAND_WAIT.equals(key) || COMMAND_GRACE.equals(key)) {
@@ -1508,6 +1585,7 @@ public final class Listener extends Service {
             seconds.setValue(current);
             AlertDialog picker = new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
                     .setTitle(title)
+                    .setMessage(explanation)
                     .setView(seconds)
                     .setPositiveButton("Save", (dialog, which) -> {
                         seconds.clearFocus();
@@ -1682,6 +1760,134 @@ public final class Listener extends Service {
             }, null)) failure.run();
         }
 
+        // Main thread only. The banner belongs to one wake, not to the Falcon turn.
+        private TextView caption;
+        private int captionWidth;
+        private WakeEvent captionWake;
+        private WindowManager.LayoutParams captionParams;
+        private final Runnable dismissCaption = this::hideCaption;
+
+        void hideCaption() {
+            if (caption == null) return;
+            caption.removeCallbacks(dismissCaption);
+            caption.setText("");
+            getSystemService(WindowManager.class).removeViewImmediate(caption);
+            caption = null;
+            captionWake = null;
+            captionParams = null;
+        }
+
+        void startCaption(SharedPreferences prefs, WakeEvent wake) {
+            hideCaption();
+            if (!prefs.getBoolean(CAPTIONS, true)) return;
+            android.util.DisplayMetrics metrics = getResources().getDisplayMetrics();
+            float dp = metrics.density;
+            int pad = Math.round(24 * dp);
+            int width = Math.min(Math.round(metrics.widthPixels * .72f),
+                    metrics.widthPixels - Math.round(352 * dp));
+            if (width < 220 * dp) width = Math.round(metrics.widthPixels * .72f);
+            TextView view = new TextView(this);
+            captionWidth = width;
+            view.setMaxWidth(width);
+            view.setMinWidth(Math.min(width, Math.round(260 * dp)));
+            view.setMinHeight(Math.round(56 * dp));
+            view.setPadding(pad, pad / 2, pad, pad / 2);
+            view.setTextSize(24 + 8 * captionSize(prefs));
+            view.setGravity(Gravity.CENTER);
+            view.setBreakStrategy(android.text.Layout.BREAK_STRATEGY_SIMPLE);
+            view.setHyphenationFrequency(android.text.Layout.HYPHENATION_FREQUENCY_NONE);
+            view.setMaxLines(2);
+            view.setTextColor(MINT);
+            view.setText("Listening…");
+            GradientDrawable background = new GradientDrawable();
+            background.setCornerRadius(22 * dp);
+            background.setColor(0xeb101923);
+            background.setStroke(Math.max(1, Math.round(dp)), 0x66557788);
+            view.setBackground(background);
+            view.setElevation(6 * dp);
+            int flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                    | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL;
+            if (wake != null) {
+                flags |= WindowManager.LayoutParams.FLAG_SECURE;
+                view.setOnClickListener(v -> {
+                    if (currentWake == wake && capturingCommand) feedback(v, false);
+                });
+            } else view.setOnClickListener(v -> hideCaption());
+            WindowManager.LayoutParams params = new WindowManager.LayoutParams(
+                    WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
+                    WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY, flags,
+                    android.graphics.PixelFormat.TRANSLUCENT);
+            params.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+            params.y = Math.round(20 * dp);
+            try {
+                getSystemService(WindowManager.class).addView(view, params);
+                caption = view;
+                captionParams = params;
+                captionWake = wake;
+            } catch (WindowManager.BadTokenException | SecurityException e) {
+                Log.w(TAG, "Live transcription overlay unavailable");
+            }
+        }
+
+        void captionWords(String words) {
+            if (words.isEmpty()) words = "Listening…";
+            int padding = caption.getPaddingLeft() + caption.getPaddingRight();
+            int desired = (int)Math.ceil(caption.getPaint().measureText(words)) + padding + 2;
+            // Resize the overlay itself: Android can otherwise rewrap at the previous partial's width.
+            int width = Math.min(captionWidth, Math.max(caption.getMinWidth(), desired));
+            if (desired > width) {
+                android.text.StaticLayout layout = android.text.StaticLayout.Builder
+                        .obtain(words, 0, words.length(), caption.getPaint(), width - padding)
+                        .setBreakStrategy(android.text.Layout.BREAK_STRATEGY_SIMPLE)
+                        .setHyphenationFrequency(android.text.Layout.HYPHENATION_FREQUENCY_NONE).build();
+                words = words.substring(layout.getLineStart(Math.max(0, layout.getLineCount() - 2)));
+            }
+            caption.setText(words);
+            if (captionParams.width != width) {
+                captionParams.width = width;
+                getSystemService(WindowManager.class).updateViewLayout(caption, captionParams);
+            }
+        }
+
+        void finishCaption(WakeEvent wake, String command, int seconds) {
+            if (caption == null || captionWake != wake) return;
+            if (command == null || (wake != null && wake.cancelled) || seconds == 0) {
+                hideCaption();
+                return;
+            }
+            captionWake = null;
+            caption.setOnClickListener(null);
+            captionParams.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+            getSystemService(WindowManager.class).updateViewLayout(caption, captionParams);
+            caption.setTextColor(0xffffffff);
+            captionWords(command);
+            TextView view = caption;
+            view.postDelayed(() -> {
+                if (caption == view) view.animate().alpha(0f).setDuration(180).start();
+            }, seconds * 1000L - 180);
+            view.postDelayed(dismissCaption, seconds * 1000L);
+        }
+
+        void previewCaption(SharedPreferences prefs) {
+            startCaption(prefs, null);
+            if (caption == null) return;
+            TextView view = caption;
+            String[] phrases = {"what’s the weather", "what’s the weather in New York",
+                    "what’s the weather in New York tomorrow"};
+            for (int i = 0; i < phrases.length; i++) {
+                String phrase = phrases[i];
+                view.postDelayed(() -> {
+                    if (caption != view) return;
+                    view.setTextColor(BLUE);
+                    captionWords(phrase);
+                }, (i + 1) * 600L);
+            }
+            view.postDelayed(() -> { if (caption == view) view.setTextColor(AMBER); }, 2500);
+            view.postDelayed(() -> {
+                if (caption == view) finishCaption(null, phrases[2], captionSeconds(prefs));
+            }, 3100);
+        }
+
         private View mic;
         private final Random micRandom = new Random();
         private int lastMicSlot = -1;
@@ -1723,6 +1929,7 @@ public final class Listener extends Service {
         @Override public void onAccessibilityEvent(AccessibilityEvent event) {}
         @Override public void onInterrupt() {}
         @Override public void onDestroy() {
+            hideCaption();
             hideMic();
             if (textInput == this) textInput = null;
             if (indicator != null) indicator.updateBadge();
@@ -1784,6 +1991,10 @@ public final class Listener extends Service {
         badgeColor = MINT;
         capturingCommand = transcribing;
         badgeUntil = transcribing ? 0 : SystemClock.uptimeMillis() + 1500;
+        if (textInput != null) {
+            if (transcribing) textInput.startCaption(getSharedPreferences("state", MODE_PRIVATE), event);
+            else textInput.hideCaption();
+        }
         if (indicator != null) indicator.updateBadge();
         wakeSound.play(getSharedPreferences("state", MODE_PRIVATE));
     }
@@ -1835,6 +2046,7 @@ public final class Listener extends Service {
     public IBinder onBind(Intent i) { return null; }
     public void onDestroy() {
         running = false;
+        if (textInput != null) textInput.hideCaption();
         restorePlayback();
         currentWake = null;
         detected = null;
@@ -2355,11 +2567,11 @@ public final class Listener extends Service {
                         }, 2600);
                     });
                     if (!transcribing) return "";
-                    String command;
+                    String command = null;
                     try {
                         System.arraycopy(recent, buffered - tail, recent, 0, tail);
                         Diagnostics.phase = "Waiting for command";
-                        command = transcribe(recorder, speech, recent, tail, samples, filter);
+                        command = transcribe(recorder, speech, recent, tail, samples, filter, event);
                     } catch (JSONException | RuntimeException e) {
                         // JSON exception messages may contain the recognition result.
                         Diagnostics.ended = e.getClass().getSimpleName();
@@ -2368,9 +2580,11 @@ public final class Listener extends Service {
                     } finally {
                         restorePlayback();
                         Diagnostics.phase = null;
+                        String finalWords = command;
                         // End the badge on every exit, including silence, mic loss and decoder errors.
                         main.post(() -> {
                             if (!running) return;
+                            if (textInput != null) textInput.finishCaption(event, finalWords, captionSeconds(prefs));
                             capturingCommand = false;
                             if (indicator != null) indicator.updateBadge();
                             else currentWake = null;
@@ -2416,7 +2630,7 @@ public final class Listener extends Service {
     }
 
     String transcribe(AudioRecord recorder, long speech, short[] recent, int buffered, short[] samples,
-            SpeechLab.Suppressor filter)
+            SpeechLab.Suppressor filter, WakeEvent event)
             throws JSONException {
         long start = SystemClock.elapsedRealtime();
         Diagnostics.heldMs = 0;
@@ -2426,6 +2640,8 @@ public final class Listener extends Service {
         String result = buffered == 0 ? null : feed(speech, recent, buffered, true);
         SharedPreferences settings = getSharedPreferences("state", MODE_PRIVATE);
         boolean vad = settings.getBoolean(VAD, true);
+        boolean live = textInput != null && settings.getBoolean(CAPTIONS, true);
+        String previousWords = "";
         boolean cue = settings.getInt(WAKE_VOLUME, DEFAULT_WAKE_VOLUME) > 0;
         Log.i(TAG, "Capture settings: vad=" + vad + ", floorDb=" + noiseFloor
                 + ", graceMs=" + graceTenths(this) * 100 + ", waitMs=" + commandWaitTenths(this) * 100);
@@ -2448,8 +2664,9 @@ public final class Listener extends Service {
                 return endCapture(start, "microphone unavailable", null);
             if (result != null) {
                 JSONObject decoded = new JSONObject(result);
+                String partial = "";
                 if (decoded.has("partial")) {
-                    String partial = decoded.optString("partial").trim();
+                    partial = decoded.optString("partial").trim();
                     if (command.length() == 0 && partial.matches("hey|(?:hey )?alexa")) partial = "";
                     segmentStarted |= !partial.isEmpty();
                 } else {
@@ -2466,6 +2683,16 @@ public final class Listener extends Service {
                         command.append(text);
                         deadline = frames + graceFrames;
                         Log.i(TAG, "Command segment finalized; waiting for continuation");
+                    }
+                }
+                if (live) {
+                    String words = SpeechLab.caption(command.toString(), partial);
+                    if (!words.equals(previousWords)) {
+                        previousWords = words;
+                        main.post(() -> {
+                            if (running && !event.cancelled && currentWake == event && textInput != null
+                                    && textInput.captionWake == event) textInput.captionWords(words);
+                        });
                     }
                 }
             }
@@ -2503,7 +2730,7 @@ public final class Listener extends Service {
             // Ignore the cue for activity decisions only. Never discard command audio.
             talking = vad && (!cue || frames >= 5) && voice.process(samples, count, false);
             if (talking) voiceUntil = frames + 7; // allow a partial result to catch up
-            result = feed(speech, samples, count, !segmentStarted);
+            result = feed(speech, samples, count, live || !segmentStarted);
         }
     }
 }
