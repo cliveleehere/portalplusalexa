@@ -52,7 +52,9 @@ final class PersonalDetector {
     private final float[][] history = new float[110][SpeechLab.Keyword.BANDS];
     private final boolean[] active = new boolean[history.length];
     private int cursor, pending, length, delay, cooldown;
-    private double best = LIMIT;
+    private final SpeechLab.Weighted weighted;
+    private final double limit;
+    private double best;
     int tail;
     String matchedProfile;
 
@@ -63,6 +65,13 @@ final class PersonalDetector {
     }
 
     PersonalDetector(VoiceBank bank, int only, java.util.function.Predicate<float[][]> blocked) {
+        this(bank, only, blocked, null);
+    }
+
+    PersonalDetector(VoiceBank bank, int only, java.util.function.Predicate<float[][]> blocked,
+                     SpeechLab.Weighted weighted) {
+        this.weighted = weighted;
+        best = limit = weighted == null ? LIMIT : weighted.candidateLimit();
         this.blocked = blocked;
         this.bank = bank;
         for (int i = 0; i < bank.people.size(); i++) {
@@ -112,12 +121,14 @@ final class PersonalDetector {
                 float[][] sample = new float[length][];
                 for (int i = 0; i < length; i++)
                     sample[i] = history[(cursor + history.length - delay - length + i) % history.length].clone();
-                best = LIMIT;
+                double cost = best;
+                best = limit;
                 if (blocked.test(sample)) {
                     cooldown = 20;
                     continue;
                 }
                 tail = count - (f + 1 - delay) * SpeechLab.BLOCK;
+                if (weighted != null && !weighted.personal(cost, tail)) continue;
                 return sample;
             }
         }

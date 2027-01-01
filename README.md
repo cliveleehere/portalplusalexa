@@ -22,9 +22,13 @@ Under **Command capture**, choose the setting that matches where you pause:
 
 **Wake sensitivity** defaults to Normal (75%). Open [Listener diagnostics](listener/README.md#wake-sensitivity-and-diagnostics) to check mic levels, wake scores and command timing before changing sensitivity.
 
-[Listener diagnostics → Test wake detection](listener/README.md#compare-wake-detectors) compares Standard (Vosk), Personal and Combined on the same audio, without sending test requests to Falcon.
+[Listener diagnostics → Test wake detection](listener/README.md#compare-wake-detectors) compares Standard (Vosk), Personal, Combined Classic and Combined Weighted on the same audio without sending test requests to Falcon.
 
 [Train wake word](listener/README.md#train-wake-word-and-report-false-wakes) saves local acoustic examples. Start with five recordings of “Alexa” per named profile. Choose Standard for Vosk alone (default), Personal for independent profile matching, or Combined for both. Tap the mic to cancel a pending request, or hold to report a false wake. If the mic has disappeared, check the timestamp and tap **Mark last wake as false** on the main screen.
+
+### Combined detector balance
+
+Select **Combined**, then open **Combined balance**. Classic (default) accepts the first qualifying match. Turn on **Use weighted detection** to favor Standard for guests or Personal for trained voices. The slider starts at **40% Standard / 60% Personal**. These are preferences, not accuracy estimates. A strong match can trigger immediately; two weaker matches can [agree on the same wake](listener/README.md#combined-detector-balance).
 
 ### False wake filters
 

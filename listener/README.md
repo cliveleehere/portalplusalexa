@@ -59,7 +59,7 @@ With listening on, tap **Record Alexa** and say just “Alexa” once in three s
 Choose **Detector** under **Wake detection**:
 - **Standard · Vosk** (default, including upgrades): use the Vosk wake grammar alone. Feedback is saved but does not change Standard decisions.
 - **Personal**: continuously match the microphone stream against enabled profiles locally, independently of Vosk wake recognition. Vosk still transcribes commands if enabled.
-- **Combined**: accept the first qualifying result from either detector, once per wake. This can catch misses but can also introduce more false triggers and costs more CPU. Shared false-wake examples can veto similar matches in Personal and both branches of Combined.
+- **Combined**: run both detectors. Classic accepts the first qualifying result; Weighted adjusts how much evidence each detector needs. This can catch misses but can also introduce more false triggers and costs more CPU. Shared false-wake examples can veto similar matches in Personal and both branches of Combined.
 
 Personal and Combined require at least two recordings in one enabled profile and **Also wake on "Alexa" alone**. Requiring “Hey” switches back to Standard because the saved examples contain “Alexa” only. Removing the last eligible profile also restores Standard. Re-select your preferred detector after restoring eligibility.
 
@@ -67,9 +67,17 @@ Personal and Combined require at least two recordings in one enabled profile and
 
 **Tap the visible mic** to cancel a pending request without learning. **Hold it** to cancel and save the detected wake sound as a negative example. These gestures use the main-screen accessibility badge; a request already sent to Falcon cannot be recalled, especially with transcription off. If wake timing is missing or too short, the app cannot save feedback. Check the confirmation message.
 
-The **Last wake** line also shows the detector that accepted that wake: **Vosk** or **Profile: <name>**. In Combined mode it shows the branch that triggered the wake, not both branches.
+The **Last wake** line shows the detector that accepted the wake. In Weighted mode it also names the other detector when both agreed.
 
 **Train wake word** manages up to eight named profiles with 20 voice examples each. **Undo last voice example** and **Clear this profile’s voice examples** affect only the selected profile. Neither removes shared filters.
+
+## Combined detector balance
+
+Under **Wake detection**, select **Combined** and tap **Combined balance**. Classic is the default, including after an upgrade. Enable **Use weighted detection**, drag toward Standard for guests or Personal for trained voices, then tap **Save**. Each side ranges from 20% to 80% in five-point steps. The initial split is 40% Standard / 60% Personal. **Reset to 50 / 50** balances preferences; switch Weighted off to return to Classic.
+
+The percentages adjust thresholds rather than averaging unlike scores. Higher Vosk confidence is better; lower Personal acoustic distance is better. At Normal sensitivity and the initial split, Vosk can trigger alone at 79% confidence or higher, and Personal can trigger alone below 0.250 distance. Strong matches do not wait for the other detector.
+
+Two borderline matches can also trigger if observed within 500 ms and their wake endpoints are within 400 ms of each other. Each must meet its own relaxed threshold (eight percentage points below the Vosk solo threshold, or 0.032 above the Personal distance limit). Filtered candidates do not contribute evidence. These settings are experimental, not calibrated probabilities. **Listener diagnostics** shows the split and whether the accepted match was solo or by agreement. A dash means no supporting score was used.
 
 ## Manage false wakes
 
@@ -101,7 +109,7 @@ A repeated match at the front of the optimized list took 0.081 ms. These timings
 Open **Listener diagnostics → Test wake detection** while listening. Choose all enabled profiles or a single eligible profile when prompted. This does not change the live detector or enroll new samples. With no eligible profiles or “Hey” required, only Standard is scored. The existing microphone is used; Falcon handoff is suspended until the test closes.
 
 1. Tap **Test wake** and say the displayed phrase once. Tap **Test no wake** for conversation or room noise without that phrase. Each trial lasts three seconds. Repeat at least ten times per type and condition; try different distances and TV noise.
-2. Standard, Personal and Combined use the same audio. Compare misses, false triggers, mean time to hit from trial start (including reaction time, in 100 ms steps), and recording-thread CPU time per trial. Standard timing includes checking feedback for the Combined comparison; Combined CPU sums both branches. VAD estimates speech activity, not recognition accuracy. Short trials do not measure false wakes per hour.
+2. Standard, Personal, Classic and Weighted use the same audio. Weighted uses the saved split even when Classic is active. Compare misses, false triggers, mean time to hit from trial start (including reaction time, in 100 ms steps), and recording-thread CPU time per trial. Standard timing includes checking feedback for Classic. Both Combined estimates include shared Vosk decoding and their respective profile matching, so don't add the rows together. VAD estimates speech activity, not recognition accuracy. Short trials do not measure false wakes per hour.
 3. Note results before closing. **End test** discards scores and resumes your selected detector. Profiles and feedback are unchanged.
 
 For a live log over USB, run:

@@ -254,6 +254,62 @@ final class SpeechLab {
         }
     }
 
+    // Per-stream evidence. Vosk confidence and DTW distance are not probabilities
+    // on a common scale. Adjust their gates, never average the two raw numbers.
+    static final class Weighted {
+        final int personalPercent, sensitivity;
+        final double voskGate, personalGate;
+        private long now, voskAt = -16000, personalAt = -16000, voskEnd, personalEnd;
+        private double confidence, distance;
+        boolean agreement;
+
+        Weighted(int personalPercent, int sensitivity) {
+            this.personalPercent = personalPercent;
+            this.sensitivity = sensitivity;
+            int bias = personalPercent - 50;
+            voskGate = (sensitivity + 2 + .2 * bias) / 100;
+            personalGate = .242 + .0008 * bias;
+        }
+
+        void advance(int samples) { now += samples; }
+        double candidateLimit() { return personalGate + .032; }
+        boolean candidate(double score) { return score >= voskGate - .08; }
+
+        private boolean aligned() {
+            // Require both recent observations and nearby acoustic endpoints.
+            return now - voskAt <= 8000 && now - personalAt <= 8000
+                    && Math.abs(voskEnd - personalEnd) <= 6400;
+        }
+
+        boolean vosk(double score, int tail) {
+            agreement = false;
+            if (!candidate(score)) return false;
+            confidence = score;
+            voskEnd = now - tail;
+            voskAt = tail < 0 ? -16000 : now;
+            agreement = aligned();
+            return score >= voskGate || agreement;
+        }
+
+        boolean personal(double cost, int tail) {
+            agreement = false;
+            if (!(cost < candidateLimit())) return false;
+            distance = cost;
+            personalEnd = now - tail;
+            personalAt = now;
+            agreement = aligned();
+            return cost < personalGate || agreement;
+        }
+
+        String describe(boolean fromVosk, boolean accepted) {
+            String v = fromVosk || agreement ? Math.round(confidence * 100) + "%" : "—";
+            String p = !fromVosk || agreement ? String.format(Locale.US, "%.3f", distance) : "—";
+            return (100-personalPercent) + "/" + personalPercent + " · Vosk " + v
+                    + " · Personal distance " + p + " · "
+                    + (agreement ? "agreement" : accepted ? "solo" : "needs agreement");
+        }
+    }
+
     static final class Score {
         int positives, negatives, misses, falseWakes, hits;
         long latency, cpu;

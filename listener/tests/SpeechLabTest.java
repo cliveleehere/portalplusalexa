@@ -54,7 +54,35 @@ public class SpeechLabTest {
         }
     }
 
+    static void weighted() {
+        SpeechLab.Weighted standard = new SpeechLab.Weighted(20, 75);
+        SpeechLab.Weighted personal = new SpeechLab.Weighted(80, 75);
+        check(standard.vosk(.75, 0) && !personal.vosk(.75, 0), "favor Vosk");
+        standard.advance(9000);
+        personal.advance(9000);
+        check(!standard.personal(.24, 0) && personal.personal(.24, 0), "favor Personal");
+        SpeechLab.Weighted w = new SpeechLab.Weighted(60, 75);
+        check(!w.vosk(.74, 3200) && !w.vosk(.74, 3200), "same detector cannot corroborate");
+        w.advance(1600);
+        check(w.personal(.27, 2400) && w.agreement, "Vosk then Personal");
+        w = new SpeechLab.Weighted(60, 75);
+        check(!w.personal(.26, 1600), "borderline profile");
+        w.advance(6400);
+        check(w.vosk(.73, 8000) && w.agreement, "Personal then delayed Vosk");
+        w.advance(8001);
+        check(!w.vosk(.73, 16001), "expired evidence");
+        check(!w.personal(.26, 0), "different acoustic endpoints");
+        check(!w.vosk(.73, -1), "missing timing cannot corroborate");
+        check(w.vosk(.95, -1) && !w.agreement, "strong solo Vosk");
+        w = new SpeechLab.Weighted(60, 75);
+        check(!w.vosk(.5, 0) && !w.personal(.26, 0), "weak evidence cannot corroborate");
+        check(w.personal(.1, 0) && !w.agreement, "strong solo profile");
+        check(new SpeechLab.Weighted(60, 65).vosk(.70, 0), "respect sensitivity");
+        System.out.println("Weighted gates, agreement, expiry, timing and sensitivity passed");
+    }
+
     public static void main(String[] args) {
+        weighted();
         check(SpeechLab.caption("", "hey alexa turn").equals("turn"), "hide wake prefix");
         check(SpeechLab.caption("", "alexa").isEmpty(), "wake only");
         check(SpeechLab.caption("", "alexander").equals("alexander"), "whole words only");

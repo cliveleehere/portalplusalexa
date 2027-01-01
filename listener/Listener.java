@@ -199,6 +199,13 @@ public final class Listener extends Service {
     }
 
     static final String PROFILE = "wake_features_v1", MODE = "wake_detector_v2";
+    static final String WEIGHTED = "combined_weighted", BALANCE = "combined_personal_percent";
+    static int balance(SharedPreferences prefs) {
+        return Math.max(20, Math.min(80, prefs.getInt(BALANCE, 60)));
+    }
+    static String balanceLabel(int personal) {
+        return "Standard " + (100 - personal) + "% · Personal " + personal + "%";
+    }
     static final int STANDARD = 0, PERSONAL = 1, COMBINED = 2;
     static final String[] DETECTORS = {"Standard · Vosk", "Personal", "Combined"};
     static volatile VoiceBank bank;
@@ -395,7 +402,11 @@ public final class Listener extends Service {
         volatile int request;
         volatile boolean ready;
         int selected = -1;
-        PersonalDetector matcher;
+        PersonalDetector matcher, weightedMatcher;
+        SpeechLab.Weighted fusion;
+        final SpeechLab.Score weightedScore = new SpeechLab.Score();
+        int weightedHit;
+        long weightedCpu;
         boolean enrolling;
         final SpeechLab.Score combined = new SpeechLab.Score();
         final short[] trialAudio = new short[48000];
@@ -434,6 +445,11 @@ public final class Listener extends Service {
                 combinedHit = -1;
                 matcher = mode == TRAIN || !bank.ready() || !prefs.getBoolean(ALLOW_SHORT_WAKE, true)
                         ? null : new PersonalDetector(bank, selected, sample -> owner.blockedByFilter(sample, true));
+                fusion = matcher == null ? null : new SpeechLab.Weighted(balance(prefs), sensitivity(prefs).percent);
+                weightedMatcher = fusion == null ? null : new PersonalDetector(bank, selected,
+                        sample -> owner.blockedByFilter(sample, true), fusion);
+                weightedHit = -1;
+                weightedCpu = 0;
                 voskHit = personalHit = -1;
                 personalCpu = voskCpu = 0;
                 floor = noiseFloor;
@@ -453,13 +469,23 @@ public final class Listener extends Service {
                 trialSize += count;
                 owner.wakeSamples += count;
                 String json = feed(decoder, pcm, count, true);
+                long decodeCpu = Debug.threadCpuTimeNanos() - before;
                 if (json != null && owner.wakeTail(json, prefs.getBoolean(ALLOW_SHORT_WAKE, true),
-                        trialSize, sensitivity(prefs).percent, true, trialAudio, COMBINED) >= 0) {
+                        trialSize, sensitivity(prefs).percent, true, trialAudio, COMBINED, null) >= 0) {
                     if (voskHit < 0) voskHit = frames * 100;
                     if (owner.combinedVoskHit && combinedHit < 0) combinedHit = frames * 100;
                 }
                 if (personalHit >= 0 && combinedHit < 0) combinedHit = personalHit;
                 voskCpu += Debug.threadCpuTimeNanos() - before;
+                if (fusion != null) {
+                    before = Debug.threadCpuTimeNanos();
+                    fusion.advance(count);
+                    boolean hit = json != null && owner.wakeTail(json, true, trialSize, fusion.sensitivity,
+                            true, trialAudio, COMBINED, fusion) >= 0;
+                    if (!hit) hit = weightedMatcher.feed(pcm, count, floor) != null;
+                    if (hit && weightedHit < 0) weightedHit = frames * 100;
+                    weightedCpu += decodeCpu + Debug.threadCpuTimeNanos() - before;
+                }
             }
             if (frames < 30) return;
             if (mode == TRAIN) {
@@ -481,10 +507,12 @@ public final class Listener extends Service {
                 vosk.add(mode == WAKE, voskHit, voskCpu);
                 personal.add(mode == WAKE, personalHit, personalCpu);
                 combined.add(mode == WAKE, combinedHit, voskCpu + personalCpu);
+                if (fusion != null) weightedScore.add(mode == WAKE, weightedHit, weightedCpu);
                 message = (mode == WAKE ? "Wake" : "Control") + " · Vosk " + hit(voskHit)
                         + (matcher == null ? "" : " · Personal " + hit(personalHit)) + " · VAD " + voiced * 100 + " ms";
                 summary = vosk.report("Standard") + (matcher == null ? "\nPersonal and Combined unavailable"
-                        : "\n" + personal.report("Personal") + "\n" + combined.report("Combined"));
+                        : "\n" + personal.report("Personal") + "\n" + combined.report("Combined · Classic")
+                        + "\n" + weightedScore.report("Weighted " + (100-fusion.personalPercent) + "/" + fusion.personalPercent));
                 Arrays.fill(trialAudio, (short)0);
                 Log.i(TAG, "Benchmark " + message + " threshold=" + sensitivity(prefs).percent
                         + " floor=" + (int)floor + " dBFS " + filterStatus + " " + summary.replace('\n', ' '));
@@ -644,7 +672,7 @@ public final class Listener extends Service {
             };
         }
 
-        private Button detectorButton, sensitivityButton;
+        private Button detectorButton, sensitivityButton, balanceButton;
         private int selectedPerson;
 
         private boolean detectorAvailable(SharedPreferences prefs) {
@@ -655,12 +683,72 @@ public final class Listener extends Service {
             SharedPreferences prefs = getSharedPreferences("state", 0);
             int mode = detector(prefs);
             detectorButton.setText("Detector: " + DETECTORS[mode]);
+            balanceButton.setVisibility(mode == COMBINED ? View.VISIBLE : View.GONE);
+            balanceButton.setText(prefs.getBoolean(WEIGHTED, false)
+                    ? "Combined balance: Weighted · " + balanceLabel(balance(prefs)) : "Combined balance: Classic");
             sensitivityButton.setEnabled(mode != PERSONAL);
+        }
+
+        private void chooseBalance(SharedPreferences prefs) {
+            LinearLayout box = new LinearLayout(this);
+            box.setOrientation(LinearLayout.VERTICAL);
+            box.setPadding(dp(24), dp(12), dp(24), dp(12));
+            Switch weighted = new Switch(this);
+            weighted.setText("Use weighted detection");
+            weighted.setTextSize(19);
+            weighted.setMinHeight(dp(48));
+            weighted.setChecked(prefs.getBoolean(WEIGHTED, false));
+            box.addView(weighted);
+            box.addView(label(this, "Classic accepts the first qualifying match. Weighted lets a strong match "
+                    + "trigger alone or two nearby, weaker matches agree. False wake filters still apply.", 17));
+            TextView split = label(this, "", 21), hint = label(this, "", 16);
+            split.setPadding(0, dp(18), 0, 0);
+            box.addView(split);
+            SeekBar slider = new SeekBar(this);
+            slider.setMax(12);
+            slider.setProgress((balance(prefs) - 20) / 5);
+            slider.setMinimumHeight(dp(48));
+            box.addView(slider);
+            box.addView(hint);
+            Button reset = new Button(this);
+            reset.setText("Reset to 50 / 50");
+            reset.setOnClickListener(v -> slider.setProgress(6));
+            box.addView(reset);
+            Runnable refresh = () -> {
+                int personal = 20 + slider.getProgress() * 5;
+                boolean on = weighted.isChecked();
+                String balance = balanceLabel(personal);
+                split.setText(balance);
+                split.setAlpha(on ? 1f : .5f);
+                slider.setContentDescription("Detector preference: " + balance);
+                slider.setEnabled(on);
+                reset.setEnabled(on && personal != 50);
+                hint.setText(!on ? "Classic is selected. Turn on Weighted to adjust the balance."
+                        : (personal == 50 ? "Balanced preference." : personal > 50
+                        ? "Favors trained voices." : "Favors Standard for guests.")
+                        + " Percentages adjust thresholds, not confidence scores.");
+            };
+            weighted.setOnCheckedChangeListener((v, checked) -> refresh.run());
+            slider.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                public void onProgressChanged(SeekBar bar, int value, boolean user) { refresh.run(); }
+                public void onStartTrackingTouch(SeekBar bar) {}
+                public void onStopTrackingTouch(SeekBar bar) {}
+            });
+            refresh.run();
+            ScrollView scroll = new ScrollView(this);
+            scroll.addView(box);
+            profileDialog().setTitle("Combined detector balance").setView(scroll)
+                    .setNegativeButton("Cancel", null)
+                    .setPositiveButton("Save", (d, which) -> {
+                        prefs.edit().putBoolean(WEIGHTED, weighted.isChecked())
+                                .putInt(BALANCE, 20 + slider.getProgress() * 5).apply();
+                        refreshDetector();
+                    }).show();
         }
 
         private void chooseDetector(SharedPreferences prefs) {
             String[] options = {"Standard · Vosk only", "Personal · saved voices only",
-                    "Combined · Vosk or saved voices"};
+                    "Combined · Classic or Weighted"};
             profileDialog().setTitle("Wake detector")
                     .setSingleChoiceItems(options, detector(prefs), (d, index) -> {
                         d.dismiss();
@@ -866,7 +954,7 @@ public final class Listener extends Service {
             }
             TextView results = label(this, "", 17);
             box.addView(results);
-            box.addView(label(this, "Times include your reaction. Combined CPU is the sum of both detectors."
+            box.addView(label(this, "Times include your reaction. Classic and Weighted share the same Vosk audio."
                     + " Closing clears scores, not your profiles.", 15));
             ScrollView scroll = new ScrollView(this);
             scroll.addView(box);
@@ -952,6 +1040,10 @@ public final class Listener extends Service {
                             + "\nWake to first command words: " + (delay < 0 ? "—" : delay + " ms")
                             + "\nExtra wait for voice: " + Diagnostics.heldMs + " ms"
                             + "\nDetector: " + DETECTORS[detector(prefs)]
+                            + (detector(prefs) != COMBINED ? "" : prefs.getBoolean(WEIGHTED, false)
+                            ? " · Weighted · " + balanceLabel(balance(prefs))
+                            + "\nPersonal distance: lower is closer. — means no supporting match."
+                            : " · Classic")
                             + "\nLast capture: " + Diagnostics.ended
                             + "\n\nThis session only. No audio or text saved."
                             + "\nUnrecognized wakes cannot be counted.");
@@ -1182,6 +1274,9 @@ public final class Listener extends Service {
             detectorButton = new Button(this);
             detectorButton.setOnClickListener(v -> chooseDetector(prefs));
             wake.addView(detectorButton);
+            balanceButton = new Button(this);
+            balanceButton.setOnClickListener(v -> chooseBalance(prefs));
+            wake.addView(balanceButton);
             Switch shortWake = new Switch(this);
             shortWake.setText("Also wake on \"Alexa\" alone");
             shortWake.setChecked(prefs.getBoolean(ALLOW_SHORT_WAKE, true));
@@ -2330,7 +2425,7 @@ public final class Listener extends Service {
     private long lastRejectionMs = -1000;
 
     private int wakeTail(String result, boolean allowShortWake, int buffered, int threshold, boolean testing,
-                         short[] recent, int mode) throws JSONException {
+                         short[] recent, int mode, SpeechLab.Weighted fusion) throws JSONException {
         combinedVoskHit = false;
         JSONObject json = new JSONObject(result);
         boolean partial = json.has("partial");
@@ -2346,18 +2441,26 @@ public final class Listener extends Service {
             if (!hey && !allowShortWake) rejection = "hey required";
             else if (prefix > 0 && !(prefix == 1 && "[unk]".equals(words.getJSONObject(0).optString("word"))))
                 rejection = "unexpected prefix";
-            boolean standard = confidence >= threshold / 100.0;
+            boolean standard = fusion == null ? confidence >= threshold / 100.0 : fusion.candidate(confidence);
             if (rejection == null && !standard) rejection = "low confidence";
             float[][] features = null;
             if (rejection == null) {
                 features = WakeProfile.fingerprint(recent, buffered, wakeSamples,
                         wake.optDouble("start", -1), wake.optDouble("end", -1));
                 boolean blocked = mode == COMBINED && blockedByFilter(features, testing);
-                if (testing) {
+                if (testing && fusion == null) {
+                    // Standard ignores shared filters; Classic honors them.
                     combinedVoskHit = !blocked;
                     return 0;
                 }
                 if (blocked) rejection = "false-wake match";
+                else if (fusion != null) {
+                    double end = wake.optDouble("end", -1);
+                    long remaining = wakeSamples - Math.round(end * 16000);
+                    int offset = end >= 0 && remaining >= 0 && remaining <= buffered ? (int)remaining : -1;
+                    if (!fusion.vosk(confidence, offset)) rejection = fusion.describe(true, false);
+                }
+                if (testing && rejection == null) return 0;
             }
             if (rejection != null) {
                 long now = SystemClock.elapsedRealtime();
@@ -2370,7 +2473,7 @@ public final class Listener extends Service {
                 }
                 continue;
             }
-            detected = new WakeEvent(this, features, "Vosk");
+            detected = new WakeEvent(this, features, fusion != null && fusion.agreement ? "Vosk + Personal" : "Vosk");
             // Keep words spoken during detection latency, not the wake phrase or earlier speech.
             long tail = wakeSamples - Math.round(wake.optDouble("end", -1) * 16000);
             if (tail < 0 || tail > buffered) {
@@ -2380,7 +2483,8 @@ public final class Listener extends Service {
             Log.i(TAG, "Wake accepted: confidence=" + confidence + ", bufferedMs=" + tail / 16
                     + ", wordMs=" + Math.round(1000 * (wake.optDouble("end", -1) - wake.optDouble("start", -1)))
                     + ", feedbackFrames=" + (features == null ? 0 : features.length));
-            Diagnostics.accepted = "Vosk · " + Diagnostics.score(confidence) + " · " + tail / 16 + " ms buffered";
+            Diagnostics.accepted = (fusion == null ? "Vosk · " + Diagnostics.score(confidence)
+                    : fusion.describe(true, true)) + " · " + tail / 16 + " ms buffered";
             Diagnostics.acceptedCount++;
             Diagnostics.speechDelay = -1;
             return (int) tail;
@@ -2451,6 +2555,7 @@ public final class Listener extends Service {
                 Math.max(2 * 16000 * 2,AudioRecord.getMinBufferSize(16000,mono,pcm)*2));
         Benchmark activeTest = null;
         PersonalDetector matcher = null;
+        SpeechLab.Weighted fusion = null;
         int lastMode = -1;
         boolean blockingPlayback = false;
         try {
@@ -2524,13 +2629,21 @@ public final class Listener extends Service {
                 }
                 if (blockingPlayback) continue;
                 int mode = detector(prefs);
-                if (mode != lastMode || (matcher != null && matcher.bank != bank)) {
+                int personal = mode == COMBINED && prefs.getBoolean(WEIGHTED, false) ? balance(prefs) : 0;
+                int threshold = sensitivity(prefs).percent;
+                if (mode != lastMode || (matcher != null && matcher.bank != bank)
+                        || personal != (fusion == null ? 0 : fusion.personalPercent)
+                        || (fusion != null && fusion.sensitivity != threshold)) {
                     reset(decoder);
                     lastMode = mode;
                     buffered = 0;
                 }
-                if (buffered == 0) matcher = mode == STANDARD ? null
-                        : new PersonalDetector(bank, -1, sample -> blockedByFilter(sample, false));
+                if (buffered == 0) {
+                    fusion = personal == 0 ? null : new SpeechLab.Weighted(personal, threshold);
+                    matcher = mode == STANDARD ? null
+                            : new PersonalDetector(bank, -1, sample -> blockedByFilter(sample, false), fusion);
+                }
+                if (fusion != null) fusion.advance(count);
                 // Keep the audio from before detection so fast command words aren't lost.
                 int retained = Math.min(buffered, recent.length - count);
                 System.arraycopy(recent, buffered - retained, recent, 0, retained);
@@ -2541,14 +2654,17 @@ public final class Listener extends Service {
                     wakeSamples += count;
                     String result = feed(decoder, samples, count, true);
                     if (result != null) tail = wakeTail(result, prefs.getBoolean(ALLOW_SHORT_WAKE, true),
-                            buffered, sensitivity(prefs).percent, false, recent, mode);
+                            buffered, threshold, false, recent, mode, fusion);
                 }
                 if (tail < 0 && matcher != null) {
                     float[][] match = matcher.feed(samples, count, voice.floor);
                     if (match != null) {
                         tail = Math.min(buffered, matcher.tail);
-                        detected = new WakeEvent(this, match, "Profile: " + matcher.matchedProfile);
-                        Diagnostics.accepted = detected.sample.source + " · " + tail / 16 + " ms buffered";
+                        detected = new WakeEvent(this, match, "Profile: " + matcher.matchedProfile
+                                + (fusion != null && fusion.agreement ? " + Vosk" : ""));
+                        Diagnostics.accepted = detected.sample.source + " · "
+                                + (fusion == null ? "" : fusion.describe(false, true) + " · ")
+                                + tail / 16 + " ms buffered";
                         Diagnostics.acceptedCount++;
                         Diagnostics.speechDelay = -1;
                         Log.i(TAG, "Wake accepted: personal, bufferedMs=" + tail / 16);

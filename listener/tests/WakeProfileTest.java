@@ -89,6 +89,9 @@ public final class WakeProfileTest {
         check(run(bank, -1, false) != null);
         check(run(bank.feedback(new WakeProfile()), -1, true) == null);
         check(run(bank.feedback(bank.feedback.add(hit, true)), -1, false) == null);
+        check(run(bank, -1, false, new SpeechLab.Weighted(60, 75)) != null);
+        check(run(bank.feedback(bank.feedback.add(hit, true)), -1, false,
+                new SpeechLab.Weighted(60, 75)) == null);
         check(run(bank.update(1, "Renamed", false, bank.people.get(1).examples), -1, false) == null);
         check(!bank.remove(1).ready() && bank.remove(1).feedback.rejects(no));
         check(!bank.examples(1, bank.people.get(1).examples.undo(false)).ready());
@@ -171,10 +174,15 @@ public final class WakeProfileTest {
     }
 
     static float[][] run(VoiceBank bank, int only, boolean alternate) {
-        PersonalDetector detector = new PersonalDetector(bank, only);
+        return run(bank, only, alternate, null);
+    }
+
+    static float[][] run(VoiceBank bank, int only, boolean alternate, SpeechLab.Weighted weighted) {
+        PersonalDetector detector = new PersonalDetector(bank, only, bank.feedback::rejects, weighted);
         short[] silence = new short[1600];
         for (int i=0; i<70; i++) check(detector.feed(silence, 1600, -60) == null);
         for (int i=0; i<12; i++) {
+            if (weighted != null) weighted.advance(1600);
             short[] pcm = i < 8 ? SpeechLabTest.signal(i, alternate, 1800) : silence;
             float[][] match = detector.feed(pcm, 1600, -60);
             if (match != null) {
